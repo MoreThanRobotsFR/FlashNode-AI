@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 load_dotenv()
 
 # We can import our modules locally after env load
+from core.gpio.base import GPIOError
 from core.gpio.factory import get_gpio_backend
 from auth_middleware import AuthMiddleware, SecurityHeadersMiddleware
 from core.mcp_supervisor import McpSupervisor
@@ -83,6 +84,12 @@ app.add_middleware(SecurityHeadersMiddleware)
 @app.exception_handler(SecurityError)
 async def refused_input(request: Request, exc: SecurityError):
     return JSONResponse({"detail": str(exc)}, status_code=413 if isinstance(exc, FirmwareTooLarge) else 400)
+
+# Une broche inaccessible n'est jamais annoncée comme pilotée.
+@app.exception_handler(GPIOError)
+async def gpio_failure(request: Request, exc: GPIOError):
+    logger.error(exc)
+    return JSONResponse({"detail": "GPIO not available. See the server logs."}, status_code=503)
 
 # Sonde sans effet de bord ni information interne.
 @app.get("/healthz", include_in_schema=False)

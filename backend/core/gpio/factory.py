@@ -1,5 +1,7 @@
 import os
 import platform
+
+from security import SecurityError
 from .base import GPIOBackend
 
 _backend_instance = None
@@ -12,6 +14,9 @@ def get_gpio_backend() -> GPIOBackend:
     # Permet de forcer un backend via variable d'environnement (ex: GPIO_BACKEND=mock)
     forced_backend = os.environ.get("GPIO_BACKEND", "").lower()
     
+    if forced_backend not in ("", "mock", "libgpiod"):
+        raise SecurityError("GPIO_BACKEND must be mock or libgpiod")
+
     # Par défaut, aarch64 (ARM 64-bit) sur Linux utilise la vraie libgpiod.
     # Tout autre environnement utilise le mock par défaut.
     use_mock = True

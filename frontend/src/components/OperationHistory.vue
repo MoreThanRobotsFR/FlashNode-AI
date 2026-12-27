@@ -42,7 +42,7 @@ function statusClass(status) {
   const s = (status || '').toUpperCase()
   if (s === 'SUCCESS' || s === 'STARTED') return s === 'SUCCESS' ? 'success' : 'info'
   if (s === 'FAILED' || s === 'ERROR') return 'error'
-  if (s === 'CANCELLED') return 'warning'
+  if (s === 'CANCELLED' || s === 'SIMULATED') return 'warning'
   return 'info'
 }
 

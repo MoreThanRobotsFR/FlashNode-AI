@@ -51,9 +51,10 @@ export const useHardwareStore = defineStore('hardware', () => {
     const endpointParam = railName === '5V' ? '5v' : '3v3'
 
     try {
-      await api.post(`/gpio/rail/${endpointParam}/${action}`)
+      const { data } = await api.post(`/gpio/rail/${endpointParam}/${action}`)
       rails.value[railName] = newState
-      notifStore.success(`Rail ${railName} → ${action.toUpperCase()}`)
+      if (data.simulated) notifStore.warning(`Rail ${railName} → ${action.toUpperCase()} (simulé)`)
+      else notifStore.success(`Rail ${railName} → ${action.toUpperCase()}`)
     } catch (error) {
       console.error(`Failed to toggle rail ${railName}`, error)
       notifStore.error(`Échec commande rail ${railName}`)
@@ -63,8 +64,9 @@ export const useHardwareStore = defineStore('hardware', () => {
   async function triggerSequence(sequenceName) {
     const notifStore = useNotificationStore()
     try {
-      await api.post(`/gpio/sequence/${sequenceName}`)
-      notifStore.success(`Séquence ${sequenceName} exécutée`)
+      const { data } = await api.post(`/gpio/sequence/${sequenceName}`)
+      if (data.simulated) notifStore.warning(`Séquence ${sequenceName} simulée : aucune broche n'a bougé`)
+      else notifStore.success(`Séquence ${sequenceName} exécutée`)
     } catch (error) {
       console.error(`Failed to trigger sequence ${sequenceName}`, error)
       notifStore.error(`Échec séquence ${sequenceName}`)

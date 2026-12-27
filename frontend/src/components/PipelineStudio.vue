@@ -30,7 +30,7 @@ const isRunning = computed(() => {
 const globalProgress = computed(() => {
   if (!flasherStore.activePipeline) return 0
   const { currentStep, totalSteps, status } = flasherStore.activePipeline
-  if (status === 'completed') return 100
+  if (status === 'completed' || status === 'simulated') return 100
   if (!totalSteps) return 0
   return Math.floor(((currentStep - 1) / totalSteps) * 100)
 })
@@ -39,6 +39,7 @@ const globalLabel = computed(() => {
   if (!flasherStore.activePipeline) return ''
   const { currentStep, totalSteps, status } = flasherStore.activePipeline
   if (status === 'completed') return '✅ Terminé'
+  if (status === 'simulated') return '🧪 Simulé : rien n\'est prouvé sur le matériel'
   if (status === 'failed' || status === 'error') return '❌ Échoué'
   if (status === 'cancelled' || status === 'stopped') return '⏹ Arrêté'
   return `Étape ${currentStep}/${totalSteps}`
@@ -54,28 +55,20 @@ const displayedSteps = computed(() => {
     let statusClass = 'pending'
     let statusText = 'Pending'
     let isSpinner = false
+    let detail = ''
 
     if (flasherStore.activePipeline && flasherStore.activePipeline.id === currentDef.id) {
-      if (flasherStore.activePipeline.status === 'completed') {
-        statusClass = 'success'
-        statusText = '✅ OK'
-      } else if (flasherStore.activePipeline.status === 'failed' || flasherStore.activePipeline.status === 'error') {
-        if (stepNum < flasherStore.activePipeline.currentStep) {
-          statusClass = 'success'
-          statusText = '✅ OK'
-        } else if (stepNum === flasherStore.activePipeline.currentStep) {
-          statusClass = 'failed'
-          statusText = '❌ Échoué'
-        }
-      } else if (flasherStore.activePipeline.status === 'running') {
-        if (stepNum < flasherStore.activePipeline.currentStep) {
-          statusClass = 'success'
-          statusText = '✅ OK'
-        } else if (stepNum === flasherStore.activePipeline.currentStep) {
-          statusClass = 'active'
-          statusText = '⚡ En cours...'
-          isSpinner = true
-        }
+      // Chaque étape affiche son propre résultat : rien n'est déduit de sa position.
+      const { status, currentStep, results } = flasherStore.activePipeline
+      const result = results[index]
+      if (result) {
+        statusClass = result.status
+        statusText = { success: '✅ OK', simulated: '🧪 Simulé' }[result.status] || '❌ Échoué'
+        detail = result.detail
+      } else if (status === 'running' && stepNum === currentStep) {
+        statusClass = 'active'
+        statusText = '⚡ En cours...'
+        isSpinner = true
       }
     }
 
@@ -85,6 +78,7 @@ const displayedSteps = computed(() => {
       statusClass,
       statusText,
       isSpinner,
+      detail,
       details: step
     }
   })
@@ -115,7 +109,7 @@ const displayedSteps = computed(() => {
       <div class="progress-bar-container global">
         <div
           class="progress-bar"
-          :class="{ completed: flasherStore.activePipeline?.status === 'completed', failed: flasherStore.activePipeline?.status === 'failed' }"
+          :class="{ completed: flasherStore.activePipeline?.status === 'completed', simulated: flasherStore.activePipeline?.status === 'simulated', failed: flasherStore.activePipeline?.status === 'failed' }"
           :style="{ width: globalProgress + '%' }"
         ></div>
       </div>
@@ -128,6 +122,8 @@ const displayedSteps = computed(() => {
           <span class="step-name">{{ step.name }}</span>
           <span :class="['step-status', { spinner: step.isSpinner }]">{{ step.statusText }}</span>
         </div>
+
+        <div v-if="step.detail" class="step-message">{{ step.detail }}</div>
 
         <div class="step-details" v-if="step.details.tool || step.details.port || step.details.target">
           <div v-if="step.details.tool">Outil: <span class="val">{{ step.details.tool }}</span></div>
@@ -242,6 +238,11 @@ const displayedSteps = computed(() => {
   box-shadow: 0 0 10px var(--success);
 }
 
+.progress-bar.simulated {
+  background: var(--warning);
+  box-shadow: 0 0 10px var(--warning);
+}
+
 .progress-bar.failed {
   background: var(--error);
   box-shadow: 0 0 10px var(--error);
@@ -276,6 +277,16 @@ const displayedSteps = computed(() => {
 
 .step.success {
   border-left: 3px solid var(--success);
+}
+
+.step.simulated {
+  border-left: 3px solid var(--warning);
+}
+
+.step-message {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
 }
 
 .step.failed {

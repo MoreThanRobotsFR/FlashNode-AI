@@ -6,14 +6,17 @@ logger = logging.getLogger(__name__)
 
 class MockGPIOBackend(GPIOBackend):
     def __init__(self):
+        super().__init__()
         self._state = {}
         logger.info("[MOCK GPIO] Backend initialized")
 
     def set(self, pin_id: str, value: int):
+        self._check(pin_id, value)
         self._state[pin_id] = value
         logger.info(f"[MOCK GPIO] {pin_id} -> {value}")
 
     def get(self, pin_id: str) -> int:
+        self._check(pin_id)
         value = self._state.get(pin_id, 0)
         logger.info(f"[MOCK GPIO] Read {pin_id}: {value}")
         return value

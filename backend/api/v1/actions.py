@@ -169,16 +169,11 @@ async def reset_device(request: ResetRequest):
     """Performs a software/GPIO reset on the target device"""
     from core.gpio.sequences import sequence_runner
     
-    target = request.target.upper()
-    if target == "RP2040":
-        success = await sequence_runner.run_sequence("rp2040_reset")
-    elif target == "ESP32":
-        success = await sequence_runner.run_sequence("esp32_reset")
-    else:
-        raise HTTPException(status_code=400, detail=f"Unknown target: {request.target}")
-    
-    history_db.log_operation("SUCCESS" if success else "FAILED", f"Reset {target}")
-    return {"status": "success" if success else "failed", "target": target}
+    target = validate_target(request.target)
+    report = await sequence_runner.run_sequence(f"{target.lower()}_reset")
+    status = "failed" if report["success"] is not True else "simulated" if report["dry_run"] else "success"
+    history_db.log_operation(status.upper(), f"Reset {target}", details=report["error"])
+    return {"status": status, "target": target}
 
 
 @router.get("/status")

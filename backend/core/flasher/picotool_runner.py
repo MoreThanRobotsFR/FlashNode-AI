@@ -6,6 +6,7 @@ class PicotoolRunner(BaseFlasher):
         cmd = [
             "picotool",
             "load",
+            "-v",  # relit la mémoire : sans cette option, picotool ne vérifie pas l'écriture
             "-x",
             validate_firmware_path(firmware_path)
         ]

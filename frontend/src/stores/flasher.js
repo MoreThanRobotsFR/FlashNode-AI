@@ -95,7 +95,7 @@ export const useFlasherStore = defineStore('flasher', () => {
       notifStore.info(`Pipeline ${name} démarré`)
     } catch (err) {
       console.error('Pipeline start failed', err)
-      notifStore.error(`Échec démarrage pipeline ${name}`)
+      notifStore.error(`Échec démarrage pipeline ${name} : ${err.response?.data?.detail || 'serveur injoignable'}`)
     }
   }
 
@@ -126,6 +126,9 @@ export const useFlasherStore = defineStore('flasher', () => {
             progress.value = 100
             const notifStore = useNotificationStore()
             notifStore.success(`Pipeline ${data.pipeline_id} terminé avec succès`)
+          } else if (data.status === 'simulated') {
+            progress.value = 100
+            useNotificationStore().warning(`Pipeline ${data.pipeline_id} simulé : rien n'est prouvé sur le matériel`)
           } else if (data.status === 'failed' || data.status === 'error') {
             const notifStore = useNotificationStore()
             notifStore.error(`Pipeline ${data.pipeline_id} échoué à l'étape ${data.step_idx}`)
@@ -136,6 +139,7 @@ export const useFlasherStore = defineStore('flasher', () => {
             currentStep: data.step_idx,
             totalSteps: data.total_steps,
             status: data.status,
+            results: data.results || [],
             details: data.step_details
           }
         }

@@ -14,6 +14,7 @@ router = APIRouter(prefix="/pipeline", tags=["Pipelines"])
 
 # Active pipeline tracking
 active_pipelines = {}
+_last_results = {}
 _cancel_flags = {}
 
 PIPELINES_DIR = os.path.join(
@@ -38,14 +39,16 @@ def _save_all_pipelines(pipelines: List[dict]):
         json.dump({"pipelines": pipelines}, f, indent=2, ensure_ascii=False)
 
 
-async def emit_progress(pipeline_id: str, step_idx: int, total_steps: int, status: str, step_details: dict = None):
+async def emit_progress(pipeline_id: str, step_idx: int, total_steps: int, status: str, step_details: dict = None,
+                        results: list = None):
     payload = {
         "type": "pipeline_progress",
         "pipeline_id": pipeline_id,
         "step_idx": step_idx,
         "total_steps": total_steps,
         "status": status,
-        "step_details": step_details or {}
+        "step_details": step_details or {},
+        "results": results or []
     }
     logger.info(f"[WS BROADCAST] pipeline_status -> {payload}. Manager ID: {id(manager)}")
     await manager.broadcast(payload, channel="pipeline_status")
@@ -97,6 +100,7 @@ def create_pipeline(request: PipelineCreateRequest):
         "on_error": request.on_error,
         "steps": request.steps
     }
+    pipeline_engine.check(pipeline_dict)  # refusé : 400, rien n'est enregistré
     
     if existing_idx is not None:
         pipelines[existing_idx] = pipeline_dict
@@ -123,16 +127,16 @@ async def start_pipeline(request: PipelineStartRequest, background_tasks: Backgr
     if name in active_pipelines and active_pipelines[name] == "running":
         raise HTTPException(status_code=400, detail="Pipeline already running")
         
+    pipeline_engine.check(pipeline_def)
     active_pipelines[name] = "running"
+    _last_results.pop(name, None)
     _cancel_flags[name] = False
     
     async def run_in_bg():
         try:
-            success = await pipeline_engine.run_pipeline(pipeline_def, cancel_check=lambda: _cancel_flags.get(name, False))
-            if _cancel_flags.get(name):
-                active_pipelines[name] = "stopped"
-            else:
-                active_pipelines[name] = "success" if success else "failed"
+            result = await pipeline_engine.run_pipeline(pipeline_def, cancel_check=lambda: _cancel_flags.get(name, False))
+            _last_results[name] = {"detail": result.detail, "results": [s.as_dict() for s in result.steps]}
+            active_pipelines[name] = {"completed": "success", "cancelled": "stopped"}.get(result.status, result.status)
         except Exception as e:
             logger.error(f"Pipeline {name} error: {e}")
             active_pipelines[name] = "error"
@@ -158,8 +162,8 @@ async def stop_pipeline():
 
 @router.get("/status/{name}")
 def get_status(name: str):
-    """Returns the status of a specific pipeline"""
-    return {"pipeline": name, "status": active_pipelines.get(name, "not_found")}
+    """running, success, simulated (jamais un succès réel), failed, stopped, error ou not_found"""
+    return {"pipeline": name, "status": active_pipelines.get(name, "not_found"), **_last_results.get(name, {})}
 
 
 @router.delete("/{name}")
@@ -178,6 +182,7 @@ def delete_pipeline(name: str):
     
     # Clean up active state
     active_pipelines.pop(name, None)
+    _last_results.pop(name, None)
     _cancel_flags.pop(name, None)
     
     return {"status": "deleted", "pipeline": name}

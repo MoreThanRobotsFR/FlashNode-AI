@@ -58,7 +58,7 @@ def test_malicious_file_already_on_disk_is_refused(fake_tools, tmp_path, serial_
 
 def test_picotool_argv(fake_tools, firmware):
     assert run(PicotoolRunner().flash(firmware)) is True
-    assert fake_tools()[0]["argv"] == ["picotool", "load", "-x", firmware]
+    assert fake_tools()[0]["argv"] == ["picotool", "load", "-v", "-x", firmware]
 
 
 def test_esptool_argv(fake_tools, firmware, serial_port):
@@ -96,5 +96,5 @@ def test_esptool_refused_before_spawn(fake_tools, firmware, serial_port, options
     {"action": "verify_checksum", "firmware": "/etc/hostname"},
 ])
 def test_pipeline_step_refused_before_spawn(fake_tools, vault, step):
-    assert run(PipelineEngine().run_pipeline({"id": "p", "steps": [step]})) is False
+    assert run(PipelineEngine().run_pipeline({"id": "p", "steps": [step]})).status == "failed"
     assert fake_tools() == []

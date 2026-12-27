@@ -145,6 +145,26 @@ class VaultManager:
             return None
         return {algorithm: self._stored_checksum(target, filename, algorithm) for algorithm in ("md5", "sha256")}
 
+    def verify_firmware(self, target: str, filename: str, expected: Optional[Dict[str, str]] = None) -> Optional[Dict]:
+        """
+        Recalcule les empreintes et les compare à celles de l'upload, puis à `expected`.
+
+        Une référence absente n'est pas une réussite : comparer un fichier à lui-même ne prouve rien.
+        """
+        filepath = self.get_firmware_path(target, filename)
+        if not filepath:
+            return None
+        report = {"ok": True}
+        for algorithm in ("md5", "sha256"):
+            sidecar = resolve_inside(self._target_dir(target), f"{filename}.{algorithm}")
+            stored = self._stored_checksum(target, filename, algorithm) if os.path.exists(sidecar) else None
+            computed = self._calculate_checksum(filepath, algorithm)
+            wanted = (expected or {}).get(algorithm)
+            match = stored == computed and (wanted is None or wanted.lower() == computed)
+            report[algorithm] = {"stored": stored, "computed": computed, "match": match}
+            report["ok"] = report["ok"] and match
+        return report
+
     def delete_firmware(self, target: str, filename: str) -> bool:
         """Deletes a firmware and its checksum files."""
         filepath = self.get_firmware_path(target, filename)

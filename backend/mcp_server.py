@@ -41,6 +41,7 @@ from mcp.server.stdio import stdio_server
 from core.device_scanner import device_scanner
 from core.vault_manager import vault_manager
 from core.history_db import history_db
+from core.gpio.base import GPIOError
 from core.gpio.power_rails import power_rails
 from core.gpio.sequences import sequence_runner
 from core.pipeline_engine import pipeline_engine
@@ -52,6 +53,7 @@ from security import (
     read_regular_file,
     resolve_inside,
     validate_baudrate,
+    validate_duration_ms,
     validate_firmware_extension,
     validate_firmware_name,
     validate_port,
@@ -134,13 +136,14 @@ def _load_pipelines():
 
 
 # Pipeline progress callback for state tracking
-async def _pipeline_progress_callback(pipeline_id, step_idx, total, status, step_details):
+async def _pipeline_progress_callback(pipeline_id, step_idx, total, status, step_details, results=None):
     _pipeline_state["pipeline_id"] = pipeline_id
     _pipeline_state["current_step"] = step_idx
     _pipeline_state["total_steps"] = total
     _pipeline_state["status"] = status
     _pipeline_state["step_details"] = step_details
-    if status in ("completed", "failed", "cancelled", "error"):
+    _pipeline_state["results"] = results
+    if status != "running":
         _pipeline_state["finished_at"] = _time.time()
 
 
@@ -290,7 +293,7 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="run_pipeline",
-            description="Runs a pre-defined multi-step pipeline by name. Pipelines can flash multiple targets, control GPIO, and validate boot output.",
+            description="Runs a pre-defined multi-step pipeline by name. Pipelines can flash multiple targets, control GPIO, and validate boot output. A result marked SIMULATED proves nothing on hardware.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -387,6 +390,19 @@ def _read_serial_sync(port: str, duration_s: int, baudrate: int) -> str:
     return output
 
 
+def _simulated_prefix() -> str:
+    """À placer devant tout résultat qui dépend d'une broche : en mode simulé, rien n'a bougé."""
+    return "[SIMULATED, no pin was driven] " if get_gpio_backend().is_mock else ""
+
+
+def _sequence_report(res: dict, done: str) -> list[types.TextContent]:
+    status = "failed" if res["success"] is not True else "simulated" if res["dry_run"] else "success"
+    report = {"status": status, "message": done if status == "success" else res["error"] or "No pin was driven (GPIO_BACKEND=mock)",
+              "dry_run": res["dry_run"], "steps_executed": res["steps_executed"]}
+    # "Error" en tête : c'est ce qui positionne isError pour le client MCP.
+    return [types.TextContent(type="text", text=("Error: " if status == "failed" else "") + json.dumps(report, indent=2))]
+
+
 # ─────────────────────────────────────────────────
 # Tool Handlers
 # ─────────────────────────────────────────────────
@@ -397,11 +413,15 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
         # ── Hardware Discovery ──
         if name == "get_connected_hardware":
             gpio_backend = get_gpio_backend()
+            try:
+                rails = await asyncio.to_thread(power_rails.get_status)
+            except GPIOError as e:
+                rails = {"error": str(e)}
             result = {
                 "usb": device_scanner.scan_usb_devices(),
                 "serial": device_scanner.scan_serial_ports(),
                 "probes": device_scanner.scan_debug_probes(),
-                "power_rails": power_rails.get_status(),
+                "power_rails": rails,
                 "gpio_backend": getattr(gpio_backend, 'backend_name', 'unknown'),
                 "gpio_is_mock": getattr(gpio_backend, 'is_mock', True),
             }
@@ -425,25 +445,18 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
             fw_name = arguments["firmware"]
             target = validate_target(arguments.get("target", "RP2040"))
 
-            checksums = vault_manager.get_checksums(target, fw_name)
-            if not checksums:
+            report = vault_manager.verify_firmware(target, fw_name)
+            if report is None:
                 return [types.TextContent(type="text", text=f"Error: Firmware {fw_name} not found in {target} vault.")]
-
-            fw_path = vault_manager.get_firmware_path(target, fw_name)
-            fresh_md5 = vault_manager._calculate_checksum(fw_path, 'md5')
-            fresh_sha256 = vault_manager._calculate_checksum(fw_path, 'sha256')
-
-            md5_ok = fresh_md5 == checksums["md5"]
-            sha256_ok = fresh_sha256 == checksums["sha256"]
 
             result = {
                 "firmware": fw_name,
                 "target": target,
-                "md5": {"stored": checksums["md5"], "computed": fresh_md5, "match": md5_ok},
-                "sha256": {"stored": checksums["sha256"], "computed": fresh_sha256, "match": sha256_ok},
-                "integrity": "OK" if (md5_ok and sha256_ok) else "MISMATCH - file may be corrupted"
+                "md5": report["md5"],
+                "sha256": report["sha256"],
+                "integrity": "OK" if report["ok"] else "MISMATCH or missing reference - upload the file again"
             }
-            return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+            return [types.TextContent(type="text", text=("" if report["ok"] else "Error: ") + json.dumps(result, indent=2))]
 
         elif name == "delete_firmware":
             fw_name = arguments["firmware"]
@@ -457,13 +470,11 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
         # ── GPIO Control ──
         elif name == "set_bootsel_mode_rp2040":
             res = await sequence_runner.run_sequence("rp2040_bootsel")
-            status = "Success - device should appear as USB mass storage" if res["success"] else f"Failed: {res.get('error', 'unknown error')}"
-            return [types.TextContent(type="text", text=json.dumps({"status": status, "dry_run": res["dry_run"], "steps_executed": res["steps_executed"]}, indent=2))]
+            return _sequence_report(res, "Sequence executed - the device should now appear as USB mass storage")
 
         elif name == "set_download_mode_esp32":
             res = await sequence_runner.run_sequence("esp32_download")
-            status = "Success - ready for esptool flash" if res["success"] else f"Failed: {res.get('error', 'unknown error')}"
-            return [types.TextContent(type="text", text=json.dumps({"status": status, "dry_run": res["dry_run"], "steps_executed": res["steps_executed"]}, indent=2))]
+            return _sequence_report(res, "Sequence executed - the ESP32 should now be ready for esptool")
 
         elif name == "set_power_rail":
             rail = arguments["rail"].lower()
@@ -472,14 +483,17 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
             if rail not in ("5v", "3v3"):
                 return [types.TextContent(type="text", text=f"Error: Unknown rail '{rail}'. Use '5v' or '3v3'.")]
 
+            if state not in ("on", "off"):
+                return [types.TextContent(type="text", text="Error: state must be 'on' or 'off'.")]
+
             is_on = state == "on"
             await power_rails.set_rail_async(rail, is_on)
-            return [types.TextContent(type="text", text=f"Rail {rail.upper()} -> {'ON' if is_on else 'OFF'}")]
+            return [types.TextContent(type="text", text=f"{_simulated_prefix()}Rail {rail.upper()} -> {'ON' if is_on else 'OFF'}")]
 
         elif name == "power_cycle":
-            off_ms = arguments.get("off_ms", 1000)
+            off_ms = validate_duration_ms(arguments.get("off_ms", 1000))
             await power_rails.power_cycle_async(off_duration_ms=off_ms)
-            return [types.TextContent(type="text", text=f"Power cycled successfully (off for {off_ms}ms). Both 5V and 3.3V rails are now ON.")]
+            return [types.TextContent(type="text", text=f"{_simulated_prefix()}Power cycle: off for {off_ms}ms, then 5V and 3.3V rails set to ON.")]
 
         # ── Flash Operations ──
         elif name == "flash_rp2040":
@@ -517,7 +531,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
                 _flash_state["finished_at"] = _time.time()
                 duration = round(_flash_state["finished_at"] - _flash_state["started_at"], 1)
                 result_str = "Success" if success else "Failed"
-                return [types.TextContent(type="text", text=f"Flash RP2040 ({tool}): {result_str} ({duration}s)")]
+                return [types.TextContent(type="text", text=f"{'' if success else 'Error: '}Flash RP2040 ({tool}): {result_str} ({duration}s)")]
             except Exception as e:
                 _flash_state.update({"status": "failed", "error": str(e), "finished_at": _time.time()})
                 raise
@@ -553,7 +567,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
                 _flash_state["finished_at"] = _time.time()
                 duration = round(_flash_state["finished_at"] - _flash_state["started_at"], 1)
                 result_str = "Success" if success else "Failed"
-                return [types.TextContent(type="text", text=f"Flash ESP32 ({port}): {result_str} ({duration}s)")]
+                return [types.TextContent(type="text", text=f"{'' if success else 'Error: '}Flash ESP32 ({port}): {result_str} ({duration}s)")]
             except Exception as e:
                 _flash_state.update({"status": "failed", "error": str(e), "finished_at": _time.time()})
                 raise
@@ -572,17 +586,23 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
             _pipeline_state.update({
                 "status": "running", "pipeline_id": pipeline_name,
                 "current_step": 0, "total_steps": len(pipeline_def.get("steps", [])),
-                "started_at": _time.time(), "finished_at": None, "error": None,
+                "started_at": _time.time(), "finished_at": None, "error": None, "results": None,
             })
 
             # Wire up progress callback
             pipeline_engine.on_step_progress = _pipeline_progress_callback
-            success = await pipeline_engine.run_pipeline(pipeline_def)
+            result = await pipeline_engine.run_pipeline(pipeline_def)
+            _pipeline_state["status"] = result.status
+            _pipeline_state["error"] = result.detail if result.status == "failed" else None
             _pipeline_state["finished_at"] = _time.time()
             duration = round(_pipeline_state["finished_at"] - _pipeline_state["started_at"], 1)
 
-            result_str = "Completed successfully" if success else f"Failed at step {_pipeline_state['current_step']}"
-            return [types.TextContent(type="text", text=f"Pipeline '{pipeline_name}': {result_str} ({duration}s)")]
+            summary = {
+                "completed": "Completed successfully",
+                "simulated": f"SIMULATED, not a real success. {result.detail}",
+            }.get(result.status, f"{result.status}. {result.detail}")
+            prefix = "" if result.status in ("completed", "simulated") else "Error: "
+            return [types.TextContent(type="text", text=f"{prefix}Pipeline '{pipeline_name}': {summary} ({duration}s)")]
 
         elif name == "reload_pipelines":
             global _pipelines_cache
@@ -632,6 +652,8 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
                 result["elapsed_s"] = round(elapsed, 1)
             if _pipeline_state["step_details"]:
                 result["current_step_details"] = _pipeline_state["step_details"]
+            if _pipeline_state.get("results"):
+                result["results"] = _pipeline_state["results"]
             if _pipeline_state["error"]:
                 result["error"] = _pipeline_state["error"]
             return [types.TextContent(type="text", text=json.dumps(result, indent=2))]

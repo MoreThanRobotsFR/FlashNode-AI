@@ -41,6 +41,8 @@ OPENOCD_TARGETS = ("target/rp2040.cfg",)
 MAX_FLASH_ADDRESS = 0x0200_0000  # 32 Mio
 MIN_BAUDRATE, MAX_BAUDRATE = 300, 4_000_000
 MIN_ADAPTER_SPEED, MAX_ADAPTER_SPEED = 1, 50_000  # kHz
+MAX_DURATION_MS = 600_000  # 10 minutes
+_DIGEST_LENGTH = {"md5": 32, "sha256": 64}
 
 # `fullmatch` partout : `$` accepterait un retour à la ligne final.
 _FIRMWARE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -119,6 +121,17 @@ def validate_baudrate(value: object) -> int:
 
 def validate_adapter_speed(value: object) -> int:
     return _bounded_int(value, MIN_ADAPTER_SPEED, MAX_ADAPTER_SPEED, "adapter speed")
+
+
+def validate_duration_ms(value: object, low: int = 1, high: int = MAX_DURATION_MS) -> int:
+    return _bounded_int(value, low, high, "duration (ms)")
+
+
+def validate_digest(value: object, algorithm: str) -> str:
+    """Empreinte hexadécimale complète, en minuscules."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{%d}" % _DIGEST_LENGTH[algorithm], value):
+        raise SecurityError(f"Invalid {algorithm}: {_DIGEST_LENGTH[algorithm]} hexadecimal characters expected")
+    return value.lower()
 
 
 def validate_flash_address(value: object) -> str:

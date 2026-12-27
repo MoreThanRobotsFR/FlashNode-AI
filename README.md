@@ -4,7 +4,7 @@
 > **Warning: do not make this station reachable over a network.**
 >
 > - **Access control has not been tested on a real station:** `FLASHNODE_API_KEY` is optional on the local machine and required everywhere else, but the traffic is not encrypted. Anyone who obtains the key can flash a board or cut its power.
-> - **A reported success does not prove the flash worked:** serial validation passes even when the port is missing. A pipeline can also end in success after a failed flash, unless `on_error` is set to `stop`.
+> - **A reported success has never been confirmed on a real board:** failures now stop a pipeline and simulated results are labelled as such, but only on a computer, with fake flashing tools. Check your board yourself.
 >
 > Based on reading the code and running it on a computer in simulated mode. Nothing has been verified on a board.
 
@@ -12,7 +12,7 @@
 > **Avertissement : ne rendez pas cette station accessible sur un réseau.**
 >
 > - **Le contrôle d'accès n'a pas été essayé sur une vraie station :** `FLASHNODE_API_KEY` est facultative sur la machine elle-même et obligatoire ailleurs, mais les échanges ne sont pas chiffrés. Toute personne qui obtient la clé peut flasher une carte ou couper son alimentation.
-> - **Un succès affiché ne prouve pas le flashage :** la validation série réussit même si le port est absent. Un pipeline peut aussi se terminer en succès après un flashage raté, si `on_error` n'est pas réglé sur `stop`.
+> - **Un succès affiché n'a jamais été confirmé sur une vraie carte :** une erreur arrête maintenant le pipeline et un résultat simulé est annoncé comme tel, mais seulement sur ordinateur, avec de faux outils de flashage. Vérifiez vous-même votre carte.
 >
 > Constat établi en lisant le code et en l'exécutant sur ordinateur, en mode simulé. Rien n'a été vérifié sur carte.
 
@@ -98,7 +98,7 @@
 ### Orchestration Multi-Puces (Pipelines)
 - Séquences de flashage pour PCB RP2040 + ESP32 sur le même board
 - Actions : flash, verify, erase, power_cycle, gpio_pulse, gpio_sequence, monitor_serial, delay
-- Conditions de validation (attente chaîne UART, timeout, retry)
+- Conditions de validation (attente chaîne UART, timeout)
 - Sauvegarde et réutilisation des pipelines au format JSON
 
 ### Pilotage Distant & IA
@@ -207,7 +207,7 @@
 #### Mode A : `picotool` (USB natif / BOOTSEL)
 - Connexion USB directe sur le RP2040
 - Nécessite le mode BOOTSEL (apparaît comme `RPI-RP2` Mass Storage)
-- Commande : `picotool load -x firmware.uf2`
+- Commande : `picotool load -v -x firmware.uf2` (`-v` relit la mémoire après l'écriture)
 - Détection : `lsusb | grep "2e8a:0003"`
 - **FlashNode-AI peut forcer BOOTSEL automatiquement via GPIO** (voir section GPIO)
 
@@ -659,7 +659,8 @@ Avec une clé : en-tête `Authorization: Bearer <clé>`, ou, depuis un navigateu
 
 ```json
 {
-  "pipeline_name": "Prod_Board_V1_Full_Deploy",
+  "id": "Prod_Board_V1_Full_Deploy",
+  "name": "Prod Board V1",
   "description": "Flash complet RP2040 + ESP32 avec validation démarrage",
   "version": "1.0",
   "on_error": "stop",
@@ -668,7 +669,7 @@ Avec une clé : en-tête `Authorization: Bearer <clé>`, ou, depuis un navigateu
       "step": 1,
       "description": "Mise sous tension du PCB",
       "action": "gpio_set",
-      "pin": "GPIO1_B3",
+      "pin": "RAIL_5V",
       "value": 1,
       "label": "Rail 5V ON"
     },
@@ -690,8 +691,7 @@ Avec une clé : en-tête `Authorization: Bearer <clé>`, ou, depuis un navigateu
       "target": "RP2040",
       "tool": "picotool",
       "firmware": "main_logic_v1.2.uf2",
-      "action": "flash",
-      "retry": 2
+      "action": "flash"
     },
     {
       "step": 5,
@@ -704,14 +704,12 @@ Avec une clé : en-tête `Authorization: Bearer <clé>`, ou, depuis un navigateu
       "description": "Flash ESP32 via Programmer V2",
       "target": "ESP32",
       "tool": "esptool",
-      "interface": "esp_prog_v2",
       "port": "/dev/ttyUSB0",
       "chip": "esp32",
       "baudrate": 921600,
       "firmware": "wifi_modem_v2.0.bin",
       "flash_address": "0x1000",
-      "action": "flash",
-      "retry": 2
+      "action": "flash"
     },
     {
       "step": 7,
@@ -737,8 +735,8 @@ Avec une clé : en-tête `Authorization: Bearer <clé>`, ou, depuis un navigateu
 
 | `action` | Paramètres clés | Description |
 |----------|----------------|-------------|
-| `flash` | `tool`, `firmware`, `interface` | Flashage |
-| `flash_and_verify` | idem | Flash + vérification mémoire |
+| `flash` | `tool`, `firmware` ; `port`, `chip`, `flash_address` pour `esptool` | Flashage, puis relecture par l'outil |
+| `flash_and_verify` | idem | Identique à `flash` |
 | `erase` | `target`, `port` | Effacement complet |
 | `reset` | `target` | Reset logiciel |
 | `gpio_set` | `pin`, `value` | Set direct d'une broche |
@@ -746,7 +744,23 @@ Avec une clé : en-tête `Authorization: Bearer <clé>`, ou, depuis un navigateu
 | `gpio_sequence` | `sequence` | Séquence prédéfinie (BOOTSEL / Download / PowerCycle) |
 | `monitor_serial` | `port`, `expected_output`, `timeout_ms` | Attente message UART |
 | `delay` | `duration_ms` | Pause |
-| `verify_checksum` | `firmware` | Vérif MD5 en flash |
+| `verify_checksum` | `target`, `firmware`, `md5` ou `sha256` facultatifs | Compare le fichier du coffre à ses empreintes d'upload, et à celles indiquées. Ne lit pas la carte |
+
+`pin` est un identifiant de `config/gpio_mapping.json` (`RAIL_5V`, `RP2040_RESET`...).
+
+### Résultat d'un pipeline
+
+| Résultat | Signification |
+|----------|---------------|
+| `completed` | Toutes les étapes ont été exécutées et ont réussi |
+| `simulated` | Aucune erreur, mais au moins une étape simulée. **Ce n'est pas un succès réel** |
+| `failed` | Au moins une étape en échec, ou pipeline refusé |
+| `cancelled` | Arrêté par l'opérateur |
+
+- La première erreur arrête le pipeline. Pour continuer, écrire `"on_error": "continue"` dans le pipeline ou dans l'étape. Le résultat final reste `failed`.
+- Un pipeline mal écrit (action, broche ou séquence inconnue, port manquant...) est refusé en entier, avant la première étape.
+- `monitor_serial` échoue si le port est absent, débranché, ou si le texte n'arrive pas à temps. Un message envoyé avant l'ouverture du port est perdu : faire répéter le message par le firmware.
+- `/pipeline/status/{name}` répond `success` pour `completed` et `stopped` pour `cancelled`.
 
 ---
 
@@ -873,6 +887,8 @@ flashnode-ai/
 │   │   │   ├── sequences.py         # BOOTSEL / Download / PowerCycle
 │   │   │   └── power_rails.py       # Rails 5V / 3.3V
 │   │   ├── pipeline_engine.py
+│   │   ├── pipeline_rules.py        # Validation et résultat des pipelines (module pur)
+│   │   ├── serial_monitor.py        # Attente d'un texte sur le port série
 │   │   ├── device_scanner.py
 │   │   ├── vault_manager.py
 │   │   ├── safe_fetch.py            # Téléchargement HTTPS contrôlé
@@ -1002,7 +1018,15 @@ Toujours lancer l'API par `backend/main.py` : c'est lui qui contrôle l'adresse 
 
 Une valeur illisible arrête le démarrage. Les broches et les durées se règlent dans `config/gpio_mapping.json` et `config/gpio_sequences.json`.
 
-**Mode simulé** (`GPIO_BACKEND=mock`, défaut hors Linux ARM64) : aucune broche n'est touchée. Un résultat obtenu dans ce mode ne prouve rien sur le matériel.
+### Mode simulé
+
+`GPIO_BACKEND=mock`, défaut hors Linux ARM64. Un résultat obtenu dans ce mode ne prouve rien sur le matériel.
+
+- **Aucune broche n'est touchée.** L'API répond `"status": "simulated"`, le MCP commence par `[SIMULATED...]` ou indique `"status": "simulated"`, l'historique affiche `SIMULATED`.
+- **Le reste est réel** : le flashage et le port série utilisent les vrais outils, et échouent s'il n'y a pas de carte.
+- **Simuler aussi une étape** `flash`, `erase` ou `monitor_serial` : ajouter `"simulate": true` à l'étape. C'est refusé hors du mode simulé. Exemple : `Demo_Mock_Pipeline`.
+
+En mode matériel (`libgpiod`), une broche inaccessible est une erreur (`503`), jamais une simulation silencieuse.
 
 ### Configuration GPIO (`config/gpio_mapping.json`)
 

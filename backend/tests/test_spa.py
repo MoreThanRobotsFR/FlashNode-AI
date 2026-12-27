@@ -18,6 +18,7 @@ def server(tmp_path_factory):
     """Vrai serveur : un client de test normaliserait les chemins malveillants."""
     root = tmp_path_factory.mktemp("app")
     shutil.copytree(BACKEND, root / "backend", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    shutil.copytree(BACKEND.parent / "config", root / "config")
     (root / "frontend_dist" / "assets").mkdir(parents=True)
     (root / "frontend_dist" / "index.html").write_text("INDEX")
     (root / "frontend_dist" / "icons.svg").write_text("ICONS")

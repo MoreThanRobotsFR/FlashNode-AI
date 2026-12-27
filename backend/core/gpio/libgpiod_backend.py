@@ -1,8 +1,6 @@
-import json
-import os
 import logging
 import time
-from .base import GPIOBackend
+from .base import GPIOBackend, GPIOError
 
 logger = logging.getLogger(__name__)
 
@@ -10,17 +8,18 @@ logger = logging.getLogger(__name__)
 class LibgpiodBackend(GPIOBackend):
     """
     GPIO backend using libgpiod v2 Python API (python3-gpiod >= 2.0).
-    Tested with Rock 5C / Radxa boards running modern Linux kernels.
+    NON TESTÉ SUR CARTE.
+
+    Une broche inaccessible lève GPIOError : jamais de repli simulé sur le matériel.
 
     Pin mapping is loaded from config/gpio_mapping.json.
     Each pin entry must have: id, chip (e.g. "/dev/gpiochip3"), offset (int), label (str), active ("high"|"low").
     """
 
     def __init__(self):
+        super().__init__()
         self.gpiod = None
         self._lines = {}    # pin_id -> gpiod.LineRequest object
-        self._state = {}    # pin_id -> current value (in-memory cache)
-        self._pin_map = {}  # pin_id -> {chip, offset, active, label, gpio_name}
 
         try:
             import gpiod
@@ -35,48 +34,16 @@ class LibgpiodBackend(GPIOBackend):
         except ImportError as e:
             logger.error(f"Failed to import gpiod v2: {e}")
 
-        self._load_pin_mapping()
-
-    def _load_pin_mapping(self):
-        """Load pin mapping from config/gpio_mapping.json"""
-        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-        config_path = os.path.join(base_dir, "config", "gpio_mapping.json")
-
-        try:
-            with open(config_path, "r") as f:
-                data = json.load(f)
-                for pin in data.get("pins", []):
-                    self._pin_map[pin["id"]] = {
-                        "chip": pin["chip"],
-                        "offset": int(pin["offset"]),
-                        "active": pin.get("active", "high"),
-                        "label": pin.get("label", pin["id"]),
-                        "gpio_name": pin.get("gpio_name", "")
-                    }
-                logger.info(f"Loaded {len(self._pin_map)} GPIO pins from mapping config")
-        except Exception as e:
-            logger.error(f"Failed to load GPIO mapping: {e}")
-
     def _get_line(self, pin_id: str):
-        """
-        Get or request a gpiod v2 line for the given pin_id.
-        Returns a gpiod.LineRequest object, or None on failure.
-        """
+        """Get or request a gpiod v2 line for the given pin_id."""
+        self._check(pin_id)
         if not self.gpiod:
-            logger.warning(f"gpiod not available, cannot access pin {pin_id}")
-            return None
-
+            raise GPIOError("libgpiod v2 is not available")
         if pin_id in self._lines:
             return self._lines[pin_id]
 
-        if pin_id not in self._pin_map:
-            logger.error(f"Pin {pin_id} not found in gpio_mapping.json")
-            return None
-
-        pin_info = self._pin_map[pin_id]
-        chip_path = pin_info["chip"]
-        offset = pin_info["offset"]
-
+        pin = self.pins[pin_id]
+        chip_path, offset = pin["chip"], int(pin["offset"])
         try:
             # gpiod v2 API: request_lines(chip, {offset: LineSettings})
             line_settings = self.gpiod.LineSettings(
@@ -88,61 +55,37 @@ class LibgpiodBackend(GPIOBackend):
                 consumer="flashnode-ai",
                 config={offset: line_settings}
             )
-            self._lines[pin_id] = request
-            self._state[pin_id] = 0
-            logger.info(f"Requested GPIO line (v2): {pin_id} -> {chip_path}:{offset} ({pin_info['label']})")
-            return request
         except Exception as e:
-            logger.error(f"Failed to request GPIO line for {pin_id} ({chip_path}:{offset}): {e}")
-            return None
+            raise GPIOError(f"Cannot use GPIO {pin_id} ({chip_path}:{offset}): {e}") from e
+        self._lines[pin_id] = request
+        logger.info(f"Requested GPIO line (v2): {pin_id} -> {chip_path}:{offset}")
+        return request
 
     def _to_gpio_value(self, pin_id: str, int_value: int):
         """Convert integer 0/1 to gpiod v2 Value enum, respecting active-low config."""
-        pin_info = self._pin_map.get(pin_id, {})
-        active_low = pin_info.get("active", "high") == "low"
+        active_low = self.pins[pin_id].get("active", "high") == "low"
         # When active_low: writing 1 means INACTIVE (inverted)
         if active_low:
             int_value = 1 - int_value
         return self.gpiod.line.Value.ACTIVE if int_value else self.gpiod.line.Value.INACTIVE
 
     def set(self, pin_id: str, value: int):
+        self._check(pin_id, value)
         request = self._get_line(pin_id)
-        pin_info = self._pin_map.get(pin_id, {})
-        offset = pin_info.get("offset", -1)
-
-        if request:
-            try:
-                gpio_val = self._to_gpio_value(pin_id, value)
-                request.set_value(offset, gpio_val)
-                self._state[pin_id] = value
-                logger.info(f"GPIO {pin_id} ({pin_info.get('label', '?')}) -> {value}")
-            except Exception as e:
-                logger.error(f"Failed to set GPIO {pin_id}: {e}")
-        else:
-            # Dry-run fallback: update cache without hardware interaction
-            self._state[pin_id] = value
-            logger.warning(f"Dry-run set GPIO {pin_id} -> {value} (line not available)")
+        try:
+            request.set_value(int(self.pins[pin_id]["offset"]), self._to_gpio_value(pin_id, value))
+        except Exception as e:
+            raise GPIOError(f"Cannot set GPIO {pin_id}: {e}") from e
+        logger.info(f"GPIO {pin_id} -> {value}")
 
     def get(self, pin_id: str) -> int:
         request = self._get_line(pin_id)
-        pin_info = self._pin_map.get(pin_id, {})
-        offset = pin_info.get("offset", -1)
-
-        if request:
-            try:
-                gpio_val = request.get_value(offset)
-                # Convert gpiod.line.Value to int
-                raw = 1 if gpio_val == self.gpiod.line.Value.ACTIVE else 0
-                # Invert if active-low
-                if pin_info.get("active", "high") == "low":
-                    raw = 1 - raw
-                self._state[pin_id] = raw
-                return raw
-            except Exception as e:
-                logger.error(f"Failed to read GPIO {pin_id}: {e}")
-
-        # Return cached state
-        return self._state.get(pin_id, 0)
+        try:
+            raw = 1 if request.get_value(int(self.pins[pin_id]["offset"])) == self.gpiod.line.Value.ACTIVE else 0
+        except Exception as e:
+            raise GPIOError(f"Cannot read GPIO {pin_id}: {e}") from e
+        # Invert if active-low
+        return 1 - raw if self.pins[pin_id].get("active", "high") == "low" else raw
 
     def pulse(self, pin_id: str, duration_ms: int):
         self.set(pin_id, 1)

@@ -3,6 +3,7 @@
     {
       "id": "Prod_Board_V1_Full_Deploy",
       "name": "Prod Board V1 - Déploiement Complet",
+      "on_error": "stop",
       "steps": [
         {
           "action": "gpio_sequence",
@@ -47,6 +48,7 @@
         },
         {
           "action": "monitor_serial",
+          "port": "/dev/ttyUSB0",
           "expected_output": "SYSTEM READY",
           "description": "Validation du boot uart complet"
         }
@@ -55,6 +57,7 @@
     {
       "id": "Demo_Mock_Pipeline",
       "name": "Démo - Mock Testing",
+      "on_error": "stop",
       "steps": [
         {
           "action": "delay",
@@ -63,6 +66,7 @@
         },
         {
           "action": "monitor_serial",
+          "simulate": true,
           "expected_output": "HELLO",
           "description": "Simulation d'attente d'une sonde"
         },
