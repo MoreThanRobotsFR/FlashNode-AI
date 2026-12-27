@@ -289,24 +289,15 @@ def is_loopback_bind(host: object) -> bool:
         return False
 
 
-def require_auth_config(host: str, api_key: Optional[str], *, auth_enforced: bool,
-                        published_on_loopback: bool = False) -> None:
+def require_auth_config(host: str, api_key: Optional[str], *, published_on_loopback: bool = False) -> None:
     """
-    Refuse une écoute réseau sans authentification réellement appliquée.
-
-    `auth_enforced` dit si le serveur VÉRIFIE la clé. Une clé configurée mais jamais
-    vérifiée ne protège rien : elle n'autorise donc pas l'écoute réseau.
+    Refuse une écoute réseau sans clé. La clé elle-même est vérifiée par `access_policy.py`.
 
     `published_on_loopback` : le processus est dans un conteneur dont les ports ne sont
     publiés que sur 127.0.0.1 de l'hôte (cas de docker-compose.yml).
     """
     if is_loopback_bind(host) or published_on_loopback:
         return
-    if not auth_enforced:
-        raise SecurityError(
-            f"Refusing to listen on {host}: this version does not authenticate requests. "
-            "Use 127.0.0.1 and an SSH tunnel or a VPN."
-        )
     if not api_key or len(api_key) < MIN_API_KEY_LENGTH:
         raise SecurityError(
             f"Refusing to listen on {host}: FLASHNODE_API_KEY must have at least {MIN_API_KEY_LENGTH} characters."

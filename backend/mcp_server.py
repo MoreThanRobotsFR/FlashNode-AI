@@ -1,10 +1,10 @@
 """
 FlashNode-AI — MCP Server
-Model Context Protocol server exposing 15 tools for AI-driven hardware programming.
+Model Context Protocol server exposing 17 tools for AI-driven hardware programming.
 
 Supports two transport modes:
   - stdio  : For Claude Desktop launching the script locally
-  - sse    : HTTP SSE on 127.0.0.1:8001 (no authentication yet: loopback only)
+  - sse    : HTTP SSE on 127.0.0.1:8001 (FLASHNODE_API_KEY required on any other address)
 
 Usage:
   python mcp_server.py              # stdio mode (default)
@@ -27,12 +27,15 @@ if str(_script_dir) not in sys.path:
     sys.path.insert(0, str(_script_dir))
 
 import psutil
+from dotenv import load_dotenv
+
+# Même configuration que l'API, y compris quand ce serveur est lancé seul.
+load_dotenv()
 
 # MCP SDK
 import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.server.transport_security import TransportSecuritySettings
 
 # FlashNode-AI Core Modules
 from core.device_scanner import device_scanner
@@ -55,6 +58,8 @@ from security import (
     validate_target,
     validate_tool,
 )
+from access_policy import AccessPolicy
+from auth_middleware import AuthMiddleware, SecurityHeadersMiddleware
 from settings import load_settings
 
 # Seul répertoire lu par l'outil upload_firmware.
@@ -690,16 +695,16 @@ async def run_stdio():
         await app.run(read_stream, write_stream, app.create_initialization_options())
 
 
-def build_sse_app(allowed_hosts: List[str]):
-    """Application HTTP du mode SSE."""
+def build_sse_app(policy: AccessPolicy):
+    """Application HTTP du mode SSE. Même contrôle d'accès que l'API ; seul /healthz est public."""
     from mcp.server.sse import SseServerTransport
     from starlette.applications import Starlette
+    from starlette.middleware import Middleware
     from starlette.responses import JSONResponse
     from starlette.routing import Route, Mount
 
-    # Host et Origin contrôlés : un site ouvert dans le navigateur de l'opérateur ne peut
-    # pas joindre le MCP local, même par DNS rebinding.
-    sse = SseServerTransport("/messages/", security_settings=TransportSecuritySettings(allowed_hosts=allowed_hosts))
+    # Host et Origin sont contrôlés par AuthMiddleware, sur /sse comme sur /messages/.
+    sse = SseServerTransport("/messages/")
 
     class SseEndpoint:
         """Application ASGI : le transport envoie lui-même toute la réponse, refus compris."""
@@ -718,6 +723,9 @@ def build_sse_app(allowed_hosts: List[str]):
         Route("/sse", endpoint=SseEndpoint(), methods=["GET"]),
         Route("/healthz", endpoint=healthz, methods=["GET"]),
         Mount("/messages/", app=sse.handle_post_message),
+    ], middleware=[
+        Middleware(SecurityHeadersMiddleware),
+        Middleware(AuthMiddleware, policy=policy, is_public=lambda method, path: path == "/healthz"),
     ])
 
 
@@ -730,8 +738,10 @@ async def run_sse():
     settings.check_exposure(host)
 
     logger.info(f"Starting MCP server in SSE mode on {host}:{port}")
-    starlette_app = build_sse_app(["127.0.0.1:*", "localhost:*", "[::1]:*"])
-    await uvicorn.Server(uvicorn.Config(starlette_app, host=host, port=port, log_level="info")).serve()
+    if not settings.api_key:
+        logger.warning("FLASHNODE_API_KEY is not set: any program on this machine can use the MCP tools")
+    starlette_app = build_sse_app(settings.access_policy())
+    await uvicorn.Server(uvicorn.Config(starlette_app, host=host, port=port, log_level="info", proxy_headers=False)).serve()
 
 
 if __name__ == "__main__":

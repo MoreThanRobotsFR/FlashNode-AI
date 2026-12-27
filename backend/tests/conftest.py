@@ -21,7 +21,7 @@ os.environ.update({
     "HISTORY_DB": str(_ROOT / "history.db"),
     "FIRMWARE_IMPORT_DIR": str(_ROOT / "import"),
 })
-for name in ("FLASHNODE_BIND", "FLASHNODE_API_KEY", "FLASHNODE_PUBLISHED_ON_LOOPBACK",
+for name in ("FLASHNODE_BIND", "FLASHNODE_API_KEY", "FLASHNODE_ALLOWED_ORIGINS", "FLASHNODE_PUBLISHED_ON_LOOPBACK",
              "MCP_HOST", "FIRMWARE_FETCH_ALLOWED_HOSTS"):
     os.environ.pop(name, None)
 (_ROOT / "import").mkdir()

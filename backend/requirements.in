@@ -4,6 +4,8 @@
 #       backend/requirements.in -o backend/requirements.txt
 fastapi==0.169.0
 uvicorn==0.58.0
+# Sans cette bibliothèque, uvicorn refuse tous les WebSockets.
+websockets==17.4
 python-dotenv==1.2.5
 pyserial==3.5
 pyudev==0.24.5; sys_platform == 'linux'

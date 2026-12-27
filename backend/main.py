@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
@@ -13,6 +13,7 @@ load_dotenv()
 
 # We can import our modules locally after env load
 from core.gpio.factory import get_gpio_backend
+from auth_middleware import AuthMiddleware, SecurityHeadersMiddleware
 from core.mcp_supervisor import McpSupervisor
 from healthcheck import local_url
 from security import FirmwareTooLarge, SecurityError, resolve_inside
@@ -62,14 +63,21 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS configuration for Frontend
+def is_public(method: str, path: str) -> bool:
+    """Sans clé : la sonde et les fichiers de l'interface, qui ne contiennent aucune donnée."""
+    return method in ("GET", "HEAD") and not path.startswith(("/api", "/ws", "/docs", "/redoc", "/openapi.json"))
+
+# Le dernier ajouté s'exécute en premier : en-têtes, puis CORS, puis authentification.
+app.add_middleware(AuthMiddleware, policy=settings.access_policy(), is_public=is_public)
+# L'interface est servie par la même origine : aucune autre n'est autorisée par défaut.
+# Pas de cookie, donc pas de `allow_credentials`.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # For dev. In prod, lock this down.
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=list(settings.allowed_origins),
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+app.add_middleware(SecurityHeadersMiddleware)
 
 # Une entrée refusée par security.py n'est jamais une erreur serveur.
 @app.exception_handler(SecurityError)
@@ -128,7 +136,7 @@ if _frontend_dist:
     async def serve_spa(request: Request, full_path: str):
         # Don't intercept API or WS routes
         if full_path.startswith(("api/", "ws/", "docs", "openapi.json", "redoc")):
-            return {"detail": "Not found"}
+            raise HTTPException(status_code=404, detail="Not found")
         # Try to serve a static file first. Vite ne place que des fichiers à la racine
         # (le reste est sous /assets) : tout chemin composé retombe sur index.html.
         try:
@@ -154,5 +162,8 @@ if __name__ == "__main__":
     except SecurityError as e:
         logger.error(e)
         sys.exit(1)
-    uvicorn.run(app, host=settings.bind, port=settings.port)
+    if not settings.api_key:
+        logger.warning("FLASHNODE_API_KEY is not set: any program on this machine can drive the station")
+    # proxy_headers=False : X-Forwarded-For permettrait de contourner la limite d'essais.
+    uvicorn.run(app, host=settings.bind, port=settings.port, proxy_headers=False)
 

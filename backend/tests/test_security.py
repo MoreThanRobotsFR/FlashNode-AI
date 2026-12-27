@@ -181,16 +181,16 @@ KEY = "k" * 32
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost"])
 def test_loopback_starts_without_key(host):
-    s.require_auth_config(host, None, auth_enforced=False)
+    s.require_auth_config(host, None)
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.42", "flashnode.local", "", None])
-@pytest.mark.parametrize("key, enforced", [(None, True), ("", True), ("short", True), (None, False), (KEY, False)])
-def test_network_bind_refused(host, key, enforced):
+@pytest.mark.parametrize("key", [None, "", "short", "k" * 31])
+def test_network_bind_refused(host, key):
     with pytest.raises(s.SecurityError):
-        s.require_auth_config(host, key, auth_enforced=enforced)
+        s.require_auth_config(host, key)
 
 
-def test_network_bind_accepted_only_with_an_enforced_key():
-    s.require_auth_config("0.0.0.0", KEY, auth_enforced=True)
-    s.require_auth_config("0.0.0.0", None, auth_enforced=False, published_on_loopback=True)
+def test_network_bind_accepted_only_with_a_key():
+    s.require_auth_config("0.0.0.0", KEY)
+    s.require_auth_config("0.0.0.0", None, published_on_loopback=True)

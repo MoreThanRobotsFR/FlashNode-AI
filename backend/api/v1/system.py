@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from core.history_db import history_db
 import platform
 import psutil
@@ -43,7 +43,7 @@ def get_version():
     }
 
 @router.get("/history")
-def get_logs(limit: int = 100, offset: int = 0):
+def get_logs(limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
     """Returns operations history"""
     return history_db.get_history(limit, offset)
 

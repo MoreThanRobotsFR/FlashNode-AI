@@ -1,16 +1,22 @@
 // src/services/ws.js
 
-const WS_BASE_URL = import.meta.env.VITE_WS_URL || 'ws://localhost:8000/ws'
+import api from './api'
+import { wsProtocols } from './auth'
+
+const WS_BASE_URL = import.meta.env.VITE_WS_URL ||
+  `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`
 
 class WSManager {
   constructor() {
     this.sockets = {}
     this.subscribers = {}
+    this.stopped = false
   }
 
   getSocket(path) {
     if (!this.sockets[path] || this.sockets[path].readyState === WebSocket.CLOSED) {
-      this.sockets[path] = new WebSocket(`${WS_BASE_URL}${path}`)
+      let opened = false
+      this.sockets[path] = new WebSocket(`${WS_BASE_URL}${path}`, wsProtocols())
       
       this.sockets[path].onmessage = (event) => {
         try {
@@ -25,7 +31,9 @@ class WSManager {
 
       this.sockets[path].onclose = () => {
         console.log(`WebSocket closed: ${path}. Reconnecting in 3s...`)
-        setTimeout(() => this.getSocket(path), 3000)
+        // Le navigateur ne dit pas pourquoi une connexion est refusée : l'API, elle, répond 401.
+        if (!opened) api.get('/system/version').catch(() => {})
+        setTimeout(() => { if (!this.stopped) this.getSocket(path) }, 3000)
       }
       
       this.sockets[path].onerror = (err) => {
@@ -33,6 +41,7 @@ class WSManager {
       }
       
       this.sockets[path].onopen = () => {
+         opened = true
          console.log(`WebSocket connected: ${path}`)
       }
     }
@@ -55,6 +64,7 @@ class WSManager {
   }
 
   closeAll() {
+    this.stopped = true
     Object.values(this.sockets).forEach(ws => {
       ws.onclose = null // Prevent auto-reconnect on explicit close
       ws.close()

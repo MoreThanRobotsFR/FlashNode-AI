@@ -5,14 +5,11 @@ Une valeur illisible arrête le démarrage : pas de repli silencieux vers un dé
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Optional, Tuple
 
+from access_policy import AccessPolicy, validate_api_key, validate_origin
 from security import SecurityError, require_auth_config
-
-# Passe à True le jour où l'API, les WebSockets ET le MCP vérifient FLASHNODE_API_KEY
-# (carte t_0eef0a86). D'ici là, aucune écoute réseau n'est possible.
-AUTH_ENFORCED = False
 
 
 def _flag(env: Mapping[str, str], name: str, default: bool) -> bool:
@@ -44,27 +41,36 @@ class Settings:
     mcp_enabled: bool
     mcp_host: str
     mcp_port: int
-    api_key: Optional[str]
+    api_key: Optional[str] = field(repr=False)
+    allowed_origins: Tuple[str, ...]
     published_on_loopback: bool
     max_firmware_bytes: int
     fetch_allowed_hosts: Tuple[str, ...]
 
     def check_exposure(self, host: str) -> None:
-        require_auth_config(host, self.api_key, auth_enforced=AUTH_ENFORCED,
-                            published_on_loopback=self.published_on_loopback)
+        require_auth_config(host, self.api_key, published_on_loopback=self.published_on_loopback)
+
+    def access_policy(self) -> AccessPolicy:
+        return AccessPolicy(self.api_key, self.allowed_origins)
+
+
+def _list(env: Mapping[str, str], name: str) -> Tuple[str, ...]:
+    return tuple(item.strip().lower() for item in env.get(name, "").split(",") if item.strip())
 
 
 def load_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
     env = os.environ if env is None else env
-    hosts = tuple(h.strip().lower() for h in env.get("FIRMWARE_FETCH_ALLOWED_HOSTS", "").split(",") if h.strip())
+    # Une clé trop courte arrête le démarrage, même en local : l'opérateur se croirait protégé.
+    api_key = env.get("FLASHNODE_API_KEY", "").strip()
     return Settings(
         bind=env.get("FLASHNODE_BIND", "").strip() or "127.0.0.1",
         port=_integer(env, "FLASHNODE_PORT", 8000, 1, 65535),
         mcp_enabled=_flag(env, "MCP_ENABLED", True),
         mcp_host=env.get("MCP_HOST", "").strip() or "127.0.0.1",
         mcp_port=_integer(env, "MCP_PORT", 8001, 1, 65535),
-        api_key=env.get("FLASHNODE_API_KEY", "").strip() or None,
+        api_key=validate_api_key(api_key) if api_key else None,
+        allowed_origins=tuple(validate_origin(o) for o in _list(env, "FLASHNODE_ALLOWED_ORIGINS")),
         published_on_loopback=_flag(env, "FLASHNODE_PUBLISHED_ON_LOOPBACK", False),
         max_firmware_bytes=_integer(env, "MAX_FIRMWARE_MB", 64, 1, 1024) * 1024 * 1024,
-        fetch_allowed_hosts=hosts,
+        fetch_allowed_hosts=_list(env, "FIRMWARE_FETCH_ALLOWED_HOSTS"),
     )

@@ -141,3 +141,35 @@ def test_supervisor_restarts_a_hung_server():
         await supervisor.stop()
         assert not supervisor.healthy
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("key", [None, "m" * 40])
+def test_sse_authentication(monkeypatch, key):
+    """Même règle que l'API : sans la clé, ni /sse ni /messages/ ne répondent."""
+    port = free_port()
+    monkeypatch.setenv("MCP_PORT", str(port))
+    if key:
+        monkeypatch.setenv("MCP_HOST", "0.0.0.0")
+        monkeypatch.setenv("FLASHNODE_API_KEY", key)
+    base = f"http://127.0.0.1:{port}"
+    good = {"Authorization": f"Bearer {key}"} if key else {}
+
+    async def scenario():
+        supervisor = McpSupervisor([sys.executable, str(BACKEND / "mcp_server.py"), "--sse"], f"{base}/healthz",
+                                   probe_interval_s=0.3)
+        supervisor.start()
+        try:
+            await until(lambda: supervisor.healthy)
+            async with httpx.AsyncClient(trust_env=False, base_url=base) as client:
+                for headers in ({}, {"Authorization": "Bearer nope"}):
+                    if key:
+                        assert (await client.get("/sse", headers=headers)).status_code == 401
+                        assert (await client.post("/messages/?session_id=0", json={}, headers=headers)).status_code == 401
+                evil = {**good, "Origin": "https://evil.example"}
+                assert (await client.get("/sse", headers=evil)).status_code == 403
+                assert (await client.post("/messages/?session_id=0", json={}, headers=evil)).status_code == 403
+            async with sse_client(f"{base}/sse", headers=good) as (read, write):
+                await exercise(read, write)
+        finally:
+            await supervisor.stop()
+    asyncio.run(asyncio.wait_for(scenario(), 90))

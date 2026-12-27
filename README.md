@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Warning: do not make this station reachable over a network.**
 >
-> - **No authentication:** the API and MCP server ask for neither a password nor a key. Anyone who can reach them can flash a board or cut its power.
+> - **Access control has not been tested on a real station:** `FLASHNODE_API_KEY` is optional on the local machine and required everywhere else, but the traffic is not encrypted. Anyone who obtains the key can flash a board or cut its power.
 > - **A reported success does not prove the flash worked:** serial validation passes even when the port is missing. A pipeline can also end in success after a failed flash, unless `on_error` is set to `stop`.
 >
 > Based on reading the code and running it on a computer in simulated mode. Nothing has been verified on a board.
@@ -11,7 +11,7 @@
 > [!WARNING]
 > **Avertissement : ne rendez pas cette station accessible sur un réseau.**
 >
-> - **Aucune authentification :** l'API et le serveur MCP ne demandent ni mot de passe ni clé. Toute personne qui peut les joindre peut flasher une carte ou couper son alimentation.
+> - **Le contrôle d'accès n'a pas été essayé sur une vraie station :** `FLASHNODE_API_KEY` est facultative sur la machine elle-même et obligatoire ailleurs, mais les échanges ne sont pas chiffrés. Toute personne qui obtient la clé peut flasher une carte ou couper son alimentation.
 > - **Un succès affiché ne prouve pas le flashage :** la validation série réussit même si le port est absent. Un pipeline peut aussi se terminer en succès après un flashage raté, si `on_error` n'est pas réglé sur `stop`.
 >
 > Constat établi en lisant le code et en l'exécutant sur ordinateur, en mode simulé. Rien n'a été vérifié sur carte.
@@ -563,6 +563,8 @@ Historique (SQLite)
 **Base URL** : `http://127.0.0.1:8000/api/v1`
 **Swagger UI** : `http://127.0.0.1:8000/docs`
 
+Si une clé est configurée, chaque requête l'envoie dans l'en-tête `Authorization: Bearer <clé>`, y compris pour `/docs`. Sans elle, la réponse est `401`. Voir [Sécurité](#-sécurité).
+
 Une valeur refusée (nom, cible, outil, port, adresse) répond `400`, un firmware trop gros `413`. Aucun outil n'est alors lancé.
 
 ### Firmwares
@@ -635,6 +637,8 @@ Une valeur refusée (nom, cible, outil, port, adresse) répond `400`, un firmwar
 ## 📡 WebSockets — Temps Réel
 
 **Base URL** : `ws://127.0.0.1:8000/ws`
+
+Avec une clé : en-tête `Authorization: Bearer <clé>`, ou, depuis un navigateur, sous-protocoles `flashnode` et `flashnode.key.<clé>`. Une connexion refusée n'est jamais ouverte (`403` à la poignée de main).
 
 | Endpoint | Description | Format JSON |
 |----------|-------------|-------------|
@@ -771,6 +775,8 @@ Règles :
 
 Serveur **Model Context Protocol** sur le Rock 5C (`127.0.0.1:8001`, SDK `mcp` 2.4.1). L'API le lance, le surveille et le relance s'il s'arrête. `MCP_ENABLED=false` le désactive.
 
+En mode SSE, `/sse` et `/messages/` demandent la même clé que l'API (`Authorization: Bearer <clé>`). Le mode stdio n'ouvre aucun port : il n'utilise pas la clé.
+
 ### Outils MCP exposés
 
 | Tool MCP | Description |
@@ -875,6 +881,8 @@ flashnode-ai/
 │   │   └── history_db.py            # SQLite
 │   ├── mcp_server.py
 │   ├── security.py                  # Validation des entrées (module pur)
+│   ├── access_policy.py             # Règles d'accès : clé, Host, Origin (module pur)
+│   ├── auth_middleware.py           # Application à l'API, aux WebSockets et au MCP
 │   ├── settings.py                  # Configuration, écoute réseau
 │   ├── healthcheck.py
 │   ├── requirements.in / .txt       # Dépendances directes / verrouillées
@@ -983,7 +991,8 @@ Toujours lancer l'API par `backend/main.py` : c'est lui qui contrôle l'adresse 
 | `FLASHNODE_PORT` | `8000` | Port de l'API |
 | `MCP_ENABLED` | `true` | Lance le serveur MCP |
 | `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8001` | Écoute du serveur MCP |
-| `FLASHNODE_API_KEY` | vide | Réservée à la future authentification (32 caractères minimum). Sans effet aujourd'hui |
+| `FLASHNODE_API_KEY` | vide | Clé d'accès, de 32 à 256 caractères parmi `A-Z a-z 0-9 . _ ~ -`. Obligatoire hors de `127.0.0.1` |
+| `FLASHNODE_ALLOWED_ORIGINS` | vide | Autres origines web autorisées, exactes et séparées par des virgules |
 | `GPIO_BACKEND` | selon la machine | `mock` : mode simulé. `libgpiod` : vraies broches |
 | `VAULT_PATH` | `vault/` | Coffre de firmwares |
 | `HISTORY_DB` | `data/history.db` | Historique SQLite |
@@ -1063,12 +1072,22 @@ Une valeur illisible arrête le démarrage. Les broches et les durées se règle
 
 ## 🔒 Sécurité
 
-**Modèle : un banc local.** Cette version n'a pas d'authentification.
+**Modèle : un banc local.** L'API et le MCP écoutent sur `127.0.0.1`. **Jamais sur Internet** : pas de redirection de port ni de proxy public. À distance, utiliser un tunnel SSH ou un VPN.
 
-- L'API et le MCP écoutent sur `127.0.0.1`. Toute autre adresse est refusée au démarrage, même si `FLASHNODE_API_KEY` est définie, tant que la clé n'est pas vérifiée par le serveur.
-- Quand l'authentification existera, l'accès réseau restera un choix explicite, avec une clé obligatoire.
-- **Jamais sur Internet.** Pas de redirection de port ni de proxy public. À distance : tunnel SSH ou VPN.
-- Toute personne qui a un compte sur la machine peut piloter la station : la réserver au banc.
+### Clé d'accès
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # à placer dans .env : FLASHNODE_API_KEY=...
+chmod 600 .env
+```
+
+- **Sans clé**, le serveur ne démarre que sur `127.0.0.1`. Tout programme lancé sur la machine peut alors piloter la station.
+- **Avec une clé**, elle est exigée partout, même en local : API, WebSockets, `/docs` et MCP en SSE. Seuls `/healthz` et les fichiers de l'interface restent publics.
+- **Écoute réseau** (`FLASHNODE_BIND` ou `MCP_HOST` différent de `127.0.0.1`) : choix explicite. Sans clé valide, le démarrage est refusé. Le réseau doit être de confiance, car HTTP n'est pas chiffré : la clé y circule en clair.
+- L'interface web demande la clé et la garde jusqu'à la fermeture de l'onglet. La clé n'est jamais acceptée dans une URL.
+- Après 20 mauvaises clés en une minute, une adresse est bloquée jusqu'à la fin de cette minute (`429`).
+- Les pages d'autres sites sont refusées, avec ou sans clé (contrôle de `Origin`, et de `Host` sans clé).
+- Changer la clé : modifier `.env`, puis redémarrer.
 
 Les noms de fichiers, cibles, outils, ports série, puces et adresses sont validés par des listes fermées dans `backend/security.py`, avant tout accès au disque et tout lancement d'outil.
 

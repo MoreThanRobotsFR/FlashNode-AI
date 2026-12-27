@@ -1,9 +1,9 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import './style.css'
-import App from './App.vue'
+import AuthGate from './AuthGate.vue'
 
-const app = createApp(App)
+const app = createApp(AuthGate)
 
 const pinia = createPinia()
 app.use(pinia)

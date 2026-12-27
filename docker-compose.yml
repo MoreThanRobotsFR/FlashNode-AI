@@ -10,7 +10,7 @@ services:
     container_name: flashnode-ai
     restart: unless-stopped
 
-    # Ne jamais retirer « 127.0.0.1: » : l'API et le MCP ne demandent pas encore de clé.
+    # Ne jamais retirer « 127.0.0.1: » : sans FLASHNODE_API_KEY, rien ne protégerait ces ports.
     ports:
       - "127.0.0.1:8000:8000"
       - "127.0.0.1:8001:8001"
