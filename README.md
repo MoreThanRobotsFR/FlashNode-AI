@@ -16,7 +16,9 @@
 >
 > Constat établi en lisant le code et en l'exécutant sur ordinateur, en mode simulé. Rien n'a été vérifié sur carte.
 
-> Station de programmation, de débogage et de test matériel de niveau industriel basée sur un **Radxa Rock 5C (16 Go / Armbian)**, pilotable par interface web avancée, par ordinateur distant, et par Intelligence Artificielle via le protocole **MCP (Model Context Protocol)**.
+> Station de programmation, de débogage et de test matériel basée sur un **Radxa Rock 5C (16 Go / Armbian)**, pilotable par interface web avancée, par ordinateur distant, et par Intelligence Artificielle via le protocole **MCP (Model Context Protocol)**.
+
+**Non testé sur carte.** Le code est vérifié sur ordinateur, en mode simulé et avec de faux outils de flashage.
 
 ---
 
@@ -39,7 +41,8 @@
 15. [Structure du Projet](#-structure-du-projet)
 16. [Déploiement sur Armbian](#-déploiement-sur-armbian)
 17. [Configuration Système](#-configuration-système)
-18. [Roadmap](#-roadmap)
+18. [Sécurité](#-sécurité)
+19. [Roadmap](#-roadmap)
 
 ---
 
@@ -99,7 +102,7 @@
 - Sauvegarde et réutilisation des pipelines au format JSON
 
 ### Pilotage Distant & IA
-- Contrôle complet via API REST depuis n'importe quel ordinateur
+- Contrôle complet via API REST, sur la machine ou par tunnel SSH / VPN
 - Serveur MCP natif pour pilotage par LLM (Claude, etc.)
 - Documentation OpenAPI auto-générée (Swagger UI intégré sur `/docs`)
 
@@ -109,7 +112,7 @@
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
-│                         RÉSEAU LOCAL / INTERNET                          │
+│              MÊME MACHINE, OU TUNNEL SSH / VPN (127.0.0.1)               │
 │                                                                          │
 │  ┌─────────────┐   ┌──────────────┐   ┌──────────────────────────────┐   │
 │  │  Navigateur │   │  PC Distant  │   │   Agent IA (Claude / autre)  │   │
@@ -218,7 +221,8 @@
           -c "adapter speed 5000" \
           -c "program firmware.elf verify reset exit"
   ```
-- Arguments personnalisables (vitesse SWD, scripts `.cfg` custom)
+- Vitesse SWD réglable ; sondes et cibles `.cfg` choisies dans une liste fixe (`backend/security.py`)
+- Le firmware est copié sous un nom constant avant l'appel (`firmware.elf` ci-dessus)
 
 ### ESP32 — Deux modes
 
@@ -395,10 +399,9 @@ rail_3v3.request(consumer="flashnode", type=gpiod.LINE_REQ_DIR_OUT)
 ### Outils CLI (ARM64 / Armbian)
 | Outil | Cible | Installation |
 |-------|-------|-------------|
-| `esptool.py` | ESP32 | `pip install esptool` |
-| `picotool` | RP2040 | Compilation depuis source (aarch64) |
+| `esptool.py` | ESP32 | `backend/requirements.txt` (4.9.0) |
+| `picotool` | RP2040 | `apt install picotool` (2.1.1) |
 | `openocd` | RP2040 SWD | `apt install openocd` |
-| `gdb-multiarch` | RP2040 debug | `apt install gdb-multiarch` |
 
 ### Frontend (SPA)
 | Composant | Technologie |
@@ -415,7 +418,7 @@ rail_3v3.request(consumer="flashnode", type=gpiod.LINE_REQ_DIR_OUT)
 
 ## 🖥️ Interface Web — Détail des Panneaux
 
-SPA organisée en panneaux redimensionnables, servie par le Rock 5C sur le port 8000.
+SPA organisée en panneaux redimensionnables, servie par le Rock 5C sur `127.0.0.1:8000`.
 
 ---
 
@@ -557,17 +560,19 @@ Historique (SQLite)
 
 ## 🌐 API REST — Endpoints
 
-**Base URL** : `http://<rock5c-ip>:8000/api/v1`
-**Swagger UI** : `http://<rock5c-ip>:8000/docs`
+**Base URL** : `http://127.0.0.1:8000/api/v1`
+**Swagger UI** : `http://127.0.0.1:8000/docs`
+
+Une valeur refusée (nom, cible, outil, port, adresse) répond `400`, un firmware trop gros `413`. Aucun outil n'est alors lancé.
 
 ### Firmwares
 | Méthode | Endpoint | Description |
 |---------|----------|-------------|
-| `POST` | `/firmware/upload` | Upload .bin / .uf2 / .elf |
+| `POST` | `/firmware/upload` | Upload .bin / .uf2 / .elf / .hex |
 | `GET` | `/firmware/list` | Liste tous les firmwares |
-| `GET` | `/firmware/{name}/checksum` | MD5 + SHA256 |
-| `DELETE` | `/firmware/{name}` | Suppression |
-| `POST` | `/firmware/fetch-url` | Téléchargement depuis URL |
+| `GET` | `/firmware/{target}/{name}/checksum` | MD5 + SHA256 |
+| `DELETE` | `/firmware/{target}/{name}` | Suppression |
+| `POST` | `/firmware/fetch-url` | Téléchargement HTTPS depuis un domaine autorisé (désactivé par défaut) |
 
 ### Périphériques
 | Méthode | Endpoint | Description |
@@ -629,7 +634,7 @@ Historique (SQLite)
 
 ## 📡 WebSockets — Temps Réel
 
-**Base URL** : `ws://<rock5c-ip>:8000/ws`
+**Base URL** : `ws://127.0.0.1:8000/ws`
 
 | Endpoint | Description | Format JSON |
 |----------|-------------|-------------|
@@ -754,13 +759,17 @@ Historique (SQLite)
     └── wifi_modem_v2.0.bin.md5
 ```
 
-Règles : checksum auto à l'upload, vérification avant chaque flash, rétention configurable (N versions max).
+Règles :
+- checksum MD5 et SHA256 calculés à l'upload ;
+- nom de 1 à 128 caractères parmi `A-Z a-z 0-9 . _ -`, commençant par une lettre ou un chiffre, avec l'extension `.bin`, `.uf2`, `.elf` ou `.hex` ;
+- 64 Mio au maximum (`MAX_FIRMWARE_MB`) ;
+- un fichier déposé à la main sous un autre nom n'apparaît pas dans la liste : le renommer.
 
 ---
 
 ## 🧠 Intégration IA — Serveur MCP
 
-Serveur **Model Context Protocol** sur le Rock 5C (port 8001).
+Serveur **Model Context Protocol** sur le Rock 5C (`127.0.0.1:8001`, SDK `mcp` 2.4.1). L'API le lance, le surveille et le relance s'il s'arrête. `MCP_ENABLED=false` le désactive.
 
 ### Outils MCP exposés
 
@@ -768,7 +777,9 @@ Serveur **Model Context Protocol** sur le Rock 5C (port 8001).
 |----------|-------------|
 | `get_connected_hardware()` | Liste périphériques USB + état GPIO |
 | `list_firmwares()` | Contenu du Vault |
-| `upload_firmware(path, target)` | Upload dans le Vault |
+| `upload_firmware(path, target)` | Copie dans le Vault un fichier du répertoire `import/` (nom seul, sans chemin) |
+| `delete_firmware(firmware, target)` | Suppression du Vault |
+| `reload_pipelines()` | Relit `config/pipelines.json` |
 | `flash_rp2040(firmware, tool, interface)` | Flash RP2040 |
 | `flash_esp32(firmware, interface, port, baud)` | Flash ESP32 |
 | `run_pipeline(name)` | Lance un pipeline |
@@ -780,7 +791,7 @@ Serveur **Model Context Protocol** sur le Rock 5C (port 8001).
 | `get_flash_status()` | Statut flashage en cours |
 | `get_pipeline_status()` | Statut pipeline |
 | `get_system_status()` | CPU, RAM, temp Rock 5C |
-| `verify_firmware_integrity(firmware)` | MD5/SHA256 |
+| `verify_firmware_integrity(firmware, target)` | MD5/SHA256 |
 
 ### Configuration Claude Desktop
 
@@ -788,12 +799,8 @@ Serveur **Model Context Protocol** sur le Rock 5C (port 8001).
 {
   "mcpServers": {
     "flashnode-ai": {
-      "command": "python3",
-      "args": ["/opt/flashnode/mcp_server.py"],
-      "env": {
-        "FLASHNODE_API": "http://192.168.1.42:8000",
-        "FLASHNODE_MCP_PORT": "8001"
-      }
+      "command": "/opt/flashnode/venv/bin/python3",
+      "args": ["/opt/flashnode/backend/mcp_server.py"]
     }
   }
 }
@@ -862,8 +869,16 @@ flashnode-ai/
 │   │   ├── pipeline_engine.py
 │   │   ├── device_scanner.py
 │   │   ├── vault_manager.py
+│   │   ├── safe_fetch.py            # Téléchargement HTTPS contrôlé
+│   │   ├── mcp_supervisor.py        # Relance du serveur MCP
+│   │   ├── serial_ports.py
 │   │   └── history_db.py            # SQLite
-│   └── mcp_server.py
+│   ├── mcp_server.py
+│   ├── security.py                  # Validation des entrées (module pur)
+│   ├── settings.py                  # Configuration, écoute réseau
+│   ├── healthcheck.py
+│   ├── requirements.in / .txt       # Dépendances directes / verrouillées
+│   └── tests/
 ├── frontend/
 │   ├── src/
 │   │   ├── components/
@@ -886,16 +901,15 @@ flashnode-ai/
 │   ├── gpio_sequences.json
 │   └── openocd/rp2040_custom.cfg
 ├── vault/
-├── pipelines/
+├── import/                          # Seul répertoire lu par upload_firmware (MCP)
 ├── data/
 │   └── history.db
-├── docker/
-│   ├── Dockerfile.aarch64
-│   └── docker-compose.yml
+├── docker/Dockerfile.aarch64
+├── docker-compose.yml               # Mode simulé
+├── docker-compose.hardware.yml      # Accès au matériel, à ajouter explicitement
 ├── scripts/
 │   ├── install_armbian.sh
 │   └── flashnode.service
-├── requirements.txt
 └── README.md
 ```
 
@@ -903,74 +917,59 @@ flashnode-ai/
 
 ## 🚀 Déploiement sur Armbian
 
-### Méthode 1 — Docker (Recommandée)
+L'installation écoute sur `127.0.0.1` seulement. Depuis un autre ordinateur, ouvrir un tunnel, puis aller sur `http://127.0.0.1:8000` :
 
 ```bash
-git clone https://github.com/your-org/flashnode-ai.git
-cd flashnode-ai
-cp .env.example .env && nano .env
-docker-compose up -d
+ssh -L 8000:127.0.0.1:8000 -L 8001:127.0.0.1:8001 utilisateur@rock5c
 ```
 
-**docker-compose.yml (extrait)**
-```yaml
-version: '3.8'
-services:
-  flashnode-ai:
-    build:
-      context: ./docker
-      dockerfile: Dockerfile.aarch64
-    privileged: true
-    network_mode: host
-    volumes:
-      - /dev/bus/usb:/dev/bus/usb
-      - /dev/gpiochip0:/dev/gpiochip0
-      - /dev/gpiochip1:/dev/gpiochip1
-      - /dev/gpiochip2:/dev/gpiochip2
-      - /dev/gpiochip3:/dev/gpiochip3
-      - /dev/gpiochip4:/dev/gpiochip4
-      - /run/udev:/run/udev:ro
-      - ./vault:/opt/flashnode/vault
-      - ./pipelines:/opt/flashnode/pipelines
-      - ./data:/opt/flashnode/data
-    restart: unless-stopped
+### Méthode 1 — Docker
+
+Mode simulé, sans accès au matériel :
+
+```bash
+git clone https://github.com/MoreThanRobotsFR/FlashNode-AI.git
+cd FlashNode-AI
+cp .env.example .env
+docker compose up -d
 ```
+
+Le conteneur tourne sans privilège (UID 10001, aucune capacité, système de fichiers en lecture seule). Les ports ne sont publiés que sur `127.0.0.1` : utiliser Docker 28 ou plus récent, car avant la version 28 une machine du même réseau local pouvait atteindre un port publié ainsi. Avec une version plus ancienne, filtrer les ports 8000 et 8001 au pare-feu.
+
+Le coffre, l'historique et la configuration sont dans des volumes nommés. Un ancien dossier `./vault` n'est pas repris : téléverser à nouveau les firmwares.
+
+**Avec le matériel.** C'est un choix explicite, dans un fichier séparé. Chaque périphérique est nommé ; ne pas revenir à `privileged: true`.
+
+```bash
+# .env : le groupe des puces GPIO et le port série de la carte
+echo "GPIO_GID=$(getent group gpio | cut -d: -f3)" >> .env
+echo "FLASHNODE_SERIAL_DEVICE=/dev/serial/by-id/<votre adaptateur>" >> .env
+docker compose -f docker-compose.yml -f docker-compose.hardware.yml up -d
+```
+
+- `/dev/gpiochip*` doit appartenir au groupe `gpio` : la règle udev est dans `scripts/install_armbian.sh`.
+- Le port série devient `/dev/ttyUSB0` dans le conteneur. Il doit être branché au démarrage.
+- Le bus USB entier est ouvert au conteneur, car le RP2040 change d'adresse en mode BOOTSEL.
 
 ### Méthode 2 — Installation directe Armbian
 
 ```bash
-# Dépendances système
-sudo apt update && sudo apt install -y \
-    python3 python3-pip python3-venv python3-gpiod \
-    libgpiod-dev libgpiod2 gpiod \
-    openocd gdb-multiarch \
-    libusb-1.0-0-dev cmake git
-
-# Compiler picotool (aarch64)
-git clone https://github.com/raspberrypi/picotool.git
-cd picotool && mkdir build && cd build
-cmake .. && make -j$(nproc) && sudo make install && cd ../..
-
-# esptool
-pip3 install esptool --break-system-packages
-
-# Permissions
-sudo usermod -aG plugdev,dialout $USER
-echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="2e8a", MODE="0666", GROUP="plugdev"' | \
-    sudo tee /etc/udev/rules.d/99-rp2040.rules
-echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="10c4", MODE="0666", GROUP="dialout"' | \
-    sudo tee /etc/udev/rules.d/99-esp32prog.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger
-
-# Application
-python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-npm install --prefix frontend && npm run build --prefix frontend
-
-# Service systemd
-sudo cp scripts/flashnode.service /etc/systemd/system/
-sudo systemctl enable --now flashnode.service
+./scripts/install_armbian.sh
+sudo systemctl start flashnode
 ```
+
+Le script installe des paquets Debian et des dépendances Python verrouillées, crée le compte `flashnode` sans privilège, les règles udev par groupe et le service systemd. Le service n'accède qu'aux GPIO, à l'USB et aux ports série.
+
+### Développement
+
+```bash
+python3 -m venv venv && source venv/bin/activate
+pip install --require-hashes -r backend/requirements-dev.txt
+python backend/main.py            # API, puis : npm run dev --prefix frontend
+cd backend && python -m pytest
+```
+
+Toujours lancer l'API par `backend/main.py` : c'est lui qui contrôle l'adresse d'écoute.
 
 ---
 
@@ -978,38 +977,23 @@ sudo systemctl enable --now flashnode.service
 
 ### Variables d'Environnement (`.env`)
 
-```env
-# Réseau
-FLASHNODE_HOST=0.0.0.0
-FLASHNODE_PORT=8000
+| Variable | Défaut | Rôle |
+|----------|--------|------|
+| `FLASHNODE_BIND` | `127.0.0.1` | Adresse d'écoute de l'API |
+| `FLASHNODE_PORT` | `8000` | Port de l'API |
+| `MCP_ENABLED` | `true` | Lance le serveur MCP |
+| `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8001` | Écoute du serveur MCP |
+| `FLASHNODE_API_KEY` | vide | Réservée à la future authentification (32 caractères minimum). Sans effet aujourd'hui |
+| `GPIO_BACKEND` | selon la machine | `mock` : mode simulé. `libgpiod` : vraies broches |
+| `VAULT_PATH` | `vault/` | Coffre de firmwares |
+| `HISTORY_DB` | `data/history.db` | Historique SQLite |
+| `FIRMWARE_IMPORT_DIR` | `import/` | Répertoire lu par l'outil MCP `upload_firmware` |
+| `MAX_FIRMWARE_MB` | `64` | Taille maximale d'un firmware |
+| `FIRMWARE_FETCH_ALLOWED_HOSTS` | vide | Domaines autorisés pour `/firmware/fetch-url`. Vide : désactivé |
 
-# Stockage
-VAULT_PATH=/opt/flashnode/vault
-PIPELINES_PATH=/opt/flashnode/pipelines
-HISTORY_DB=/opt/flashnode/data/history.db
+Une valeur illisible arrête le démarrage. Les broches et les durées se règlent dans `config/gpio_mapping.json` et `config/gpio_sequences.json`.
 
-# GPIO Rock 5C (numéros absolus RK3588S2)
-GPIO_RAIL_5V=43           # Pin 7  — GPIO1_B3
-GPIO_RAIL_3V3=139         # Pin 11 — GPIO4_B3
-GPIO_RESET_RP2040=138     # Pin 13 — GPIO4_B2 (actif bas)
-GPIO_BOOTSEL_RP2040=140   # Pin 15 — GPIO4_B4 (actif bas)
-GPIO_EN_ESP32=37          # Pin 16 — GPIO1_A5
-GPIO_GPIO0_ESP32=40       # Pin 18 — GPIO1_B0 (actif bas)
-
-# Timings Boot (ms)
-BOOTSEL_HOLD_MS=100
-BOOTSEL_DETECT_WAIT_MS=500
-ESP32_DOWNLOAD_RESET_MS=200
-ESP32_DOWNLOAD_WAIT_MS=300
-
-# MCP
-MCP_ENABLED=true
-MCP_PORT=8001
-
-# Sécurité
-SECRET_KEY=changez_cette_cle_en_production
-API_KEY_ENABLED=false
-```
+**Mode simulé** (`GPIO_BACKEND=mock`, défaut hors Linux ARM64) : aucune broche n'est touchée. Un résultat obtenu dans ce mode ne prouve rien sur le matériel.
 
 ### Configuration GPIO (`config/gpio_mapping.json`)
 
@@ -1074,6 +1058,21 @@ API_KEY_ENABLED=false
   }
 }
 ```
+
+---
+
+## 🔒 Sécurité
+
+**Modèle : un banc local.** Cette version n'a pas d'authentification.
+
+- L'API et le MCP écoutent sur `127.0.0.1`. Toute autre adresse est refusée au démarrage, même si `FLASHNODE_API_KEY` est définie, tant que la clé n'est pas vérifiée par le serveur.
+- Quand l'authentification existera, l'accès réseau restera un choix explicite, avec une clé obligatoire.
+- **Jamais sur Internet.** Pas de redirection de port ni de proxy public. À distance : tunnel SSH ou VPN.
+- Toute personne qui a un compte sur la machine peut piloter la station : la réserver au banc.
+
+Les noms de fichiers, cibles, outils, ports série, puces et adresses sont validés par des listes fermées dans `backend/security.py`, avant tout accès au disque et tout lancement d'outil.
+
+**Dépendances.** `backend/requirements.txt` fixe les versions et les empreintes ; les images Docker sont fixées par empreinte. Elles ne se mettent donc plus à jour seules : à revoir régulièrement.
 
 ---
 
