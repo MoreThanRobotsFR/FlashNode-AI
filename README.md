@@ -1,5 +1,21 @@
 # 🚀 FlashNode-AI — Station de Programmation & Débogage Universelle
 
+> [!WARNING]
+> **Warning: do not make this station reachable over a network.**
+>
+> - **No authentication:** the API and MCP server ask for neither a password nor a key. Anyone who can reach them can flash a board or cut its power.
+> - **A reported success does not prove the flash worked:** serial validation passes even when the port is missing. A pipeline can also end in success after a failed flash, unless `on_error` is set to `stop`.
+>
+> Based on reading the code and running it on a computer in simulated mode. Nothing has been verified on a board.
+
+> [!WARNING]
+> **Avertissement : ne rendez pas cette station accessible sur un réseau.**
+>
+> - **Aucune authentification :** l'API et le serveur MCP ne demandent ni mot de passe ni clé. Toute personne qui peut les joindre peut flasher une carte ou couper son alimentation.
+> - **Un succès affiché ne prouve pas le flashage :** la validation série réussit même si le port est absent. Un pipeline peut aussi se terminer en succès après un flashage raté, si `on_error` n'est pas réglé sur `stop`.
+>
+> Constat établi en lisant le code et en l'exécutant sur ordinateur, en mode simulé. Rien n'a été vérifié sur carte.
+
 > Station de programmation, de débogage et de test matériel de niveau industriel basée sur un **Radxa Rock 5C (16 Go / Armbian)**, pilotable par interface web avancée, par ordinateur distant, et par Intelligence Artificielle via le protocole **MCP (Model Context Protocol)**.
 
 ---
