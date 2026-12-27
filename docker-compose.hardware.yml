@@ -1,0 +1,31 @@
+# Accès au matériel — ÉLARGISSEMENT EXPLICITE, à ajouter à docker-compose.yml.
+# NON TESTÉ SUR CARTE.
+#
+# Chaque périphérique est nommé. Ne pas remplacer cette liste par « privileged: true ».
+# Dans .env :
+#   GPIO_GID=...               getent group gpio | cut -d: -f3
+#   FLASHNODE_SERIAL_DEVICE=...  ls /dev/serial/by-id/
+services:
+  flashnode-ai:
+    environment:
+      GPIO_BACKEND: libgpiod
+
+    group_add:
+      - "20"   # dialout (Debian)
+      - "46"   # plugdev (Debian)
+      - "${GPIO_GID:?définir GPIO_GID dans .env}"
+
+    devices:
+      # Les deux puces utilisées par config/gpio_mapping.json
+      - /dev/gpiochip1:/dev/gpiochip1
+      - /dev/gpiochip4:/dev/gpiochip4
+      # Le port doit être branché au démarrage du conteneur
+      - "${FLASHNODE_SERIAL_DEVICE:?définir FLASHNODE_SERIAL_DEVICE dans .env}:/dev/ttyUSB0"
+
+    # Le RP2040 change de numéro USB en passant en BOOTSEL : le bus entier est nécessaire
+    # à picotool et à OpenOCD. 189 = périphériques USB, sans droit de création (m).
+    device_cgroup_rules:
+      - "c 189:* rw"
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+      - /run/udev:/run/udev:ro

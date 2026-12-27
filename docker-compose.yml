@@ -1,40 +1,55 @@
+# FlashNode-AI — mode SIMULÉ par défaut, joignable depuis cette machine seulement.
+#
+# Matériel réel (choix explicite, voir README) :
+#   docker compose -f docker-compose.yml -f docker-compose.hardware.yml up -d
 services:
   flashnode-ai:
     build:
       context: .
       dockerfile: docker/Dockerfile.aarch64
     container_name: flashnode-ai
-    privileged: true
-    network_mode: host
     restart: unless-stopped
+
+    # Ne jamais retirer « 127.0.0.1: » : l'API et le MCP ne demandent pas encore de clé.
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8001:8001"
 
     env_file:
       - .env
 
     environment:
-      - GPIO_BACKEND=libgpiod
+      GPIO_BACKEND: mock
+      # 0.0.0.0 À L'INTÉRIEUR du conteneur. La variable suivante déclare que les ports
+      # ne sont publiés que sur 127.0.0.1 ; sans elle, le démarrage est refusé.
+      FLASHNODE_BIND: "0.0.0.0"
+      MCP_HOST: "0.0.0.0"
+      FLASHNODE_PUBLISHED_ON_LOOPBACK: "true"
+      FLASHNODE_PORT: "8000"
+      MCP_PORT: "8001"
+      VAULT_PATH: /opt/flashnode/vault
+      HISTORY_DB: /opt/flashnode/data/history.db
+      FIRMWARE_IMPORT_DIR: /opt/flashnode/import
+
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777,noexec,nosuid,nodev
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 256
 
     volumes:
-      # Hardware passthrough — GPIO chips (RK3588S2 has gpiochip0-4)
-      - /dev/bus/usb:/dev/bus/usb
-      - /dev/gpiochip0:/dev/gpiochip0
-      - /dev/gpiochip1:/dev/gpiochip1
-      - /dev/gpiochip2:/dev/gpiochip2
-      - /dev/gpiochip3:/dev/gpiochip3
-      - /dev/gpiochip4:/dev/gpiochip4
-      - /run/udev:/run/udev:ro
+      # Volumes nommés : ils reprennent le propriétaire défini dans l'image (UID 10001).
+      - vault:/opt/flashnode/vault
+      - data:/opt/flashnode/data
+      - config:/opt/flashnode/config
+      # Seul répertoire lu par l'outil MCP upload_firmware
+      - ./import:/opt/flashnode/import:ro
 
-      # Serial ports — dynamically mapped
-      # Docker --device would be better but compose doesn't support wildcards
-      # privileged: true gives access to all /dev/ttyUSB* and /dev/ttyACM*
-
-      # Persistent data
-      - ./vault:/opt/flashnode/vault
-      - ./data:/opt/flashnode/data
-      - ./config:/opt/flashnode/config
-
-    healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/system/status')"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
+volumes:
+  vault:
+  data:
+  config:

@@ -1,0 +1,17 @@
+# Dépendances directes. Après une modification, régénérer requirements.txt (versions et
+# empreintes de tout l'arbre) :
+#   uv pip compile --universal --python-version 3.11 --generate-hashes \
+#       backend/requirements.in -o backend/requirements.txt
+fastapi==0.169.0
+uvicorn==0.58.0
+python-dotenv==1.2.5
+pyserial==3.5
+pyudev==0.24.5; sys_platform == 'linux'
+gpiod==2.6.0; sys_platform == 'linux'
+psutil==7.2.2
+python-multipart==0.0.37
+httpx==0.29.0
+aiofiles==25.1.0
+mcp==2.4.1
+# 4.x : la 5.x renomme les commandes et change la sortie lue pour la progression.
+esptool==4.9.0

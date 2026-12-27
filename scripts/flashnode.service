@@ -1,39 +1,67 @@
 [Unit]
 Description=FlashNode-AI — Station de programmation et test matériel
 Documentation=https://github.com/MoreThanRobotsFR/FlashNode-AI
-After=network.target
-Wants=network-online.target
+After=network.target modprobe@usbserial.service modprobe@cdc_acm.service
+# Les groupes de périphériques de DeviceAllow doivent exister au démarrage du service
+Wants=modprobe@usbserial.service modprobe@cdc_acm.service
+
+# NON TESTÉ SUR CARTE
 
 [Service]
 Type=simple
-User=root
-# Root is required for GPIO chip access and USB device control on Armbian.
-# The application itself restricts operations to the flashnode user group.
+# L'accès au matériel passe par les groupes, pas par root.
+User=flashnode
+Group=flashnode
+SupplementaryGroups=gpio dialout plugdev
 
 WorkingDirectory=/opt/flashnode
 EnvironmentFile=/opt/flashnode/.env
 Environment="PATH=/opt/flashnode/venv/bin:/usr/local/bin:/usr/bin:/bin"
-Environment="GPIO_BACKEND=libgpiod"
 Environment="VIRTUAL_ENV=/opt/flashnode/venv"
+Environment="PYTHONDONTWRITEBYTECODE=1"
 
-ExecStart=/opt/flashnode/venv/bin/python3 -m uvicorn backend.main:app \
-    --host 0.0.0.0 \
-    --port 8000 \
-    --workers 1 \
-    --log-level info
+# main.py lit FLASHNODE_BIND (127.0.0.1 par défaut) et refuse une écoute réseau non protégée.
+# Il lance et surveille aussi le serveur MCP.
+ExecStart=/opt/flashnode/venv/bin/python3 backend/main.py
 
-# Restart policy
 Restart=always
 RestartSec=5
 
-# Security hardening (compatible with GPIO/USB access)
-NoNewPrivileges=false
-ProtectSystem=false
+# Fichiers
+ProtectSystem=strict
+ReadWritePaths=/opt/flashnode/vault /opt/flashnode/data /opt/flashnode/config
 ProtectHome=true
-ReadWritePaths=/opt/flashnode/vault /opt/flashnode/data /dev
+PrivateTmp=true
+UMask=0077
+
+# Périphériques : ceux-ci et rien d'autre
+DevicePolicy=closed
+DeviceAllow=char-gpiochip rw
+DeviceAllow=char-ttyUSB rw
+DeviceAllow=char-ttyACM rw
+DeviceAllow=char-usb_device rw
+
+# Privilèges
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+# NETLINK : événements udev
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
 
 # Resource limits
 LimitNOFILE=65536
+MemoryMax=1G
+TasksMax=256
 
 # Logging
 StandardOutput=journal

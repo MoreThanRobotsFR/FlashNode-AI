@@ -1,81 +1,66 @@
 # ============================================================
 # FlashNode-AI — Dockerfile for aarch64 (Rock 5C / Armbian)
-# Target: Debian 13 Trixie
+# Target: Debian 13 Trixie — NON TESTÉ SUR CARTE
+#
+# Images épinglées par empreinte. Pour les mettre à jour :
+#   docker buildx imagetools inspect debian:trixie-slim
 # ============================================================
 
 # Stage 1: Build frontend
-FROM node:20-alpine AS frontend-builder
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS frontend-builder
 WORKDIR /build/frontend
 COPY frontend/package*.json ./
 RUN npm ci --no-audit
 COPY frontend/ ./
 RUN npm run build
 
-# Stage 2: Backend + runtime
-FROM debian:trixie-slim
+# Stage 2: Python dependencies (pip et les outils de compilation restent ici)
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS python-builder
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+COPY backend/requirements.txt /tmp/requirements.txt
+RUN python3 -m venv /opt/flashnode/venv \
+    && /opt/flashnode/venv/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt
 
-ENV DEBIAN_FRONTEND=noninteractive
+# Stage 3: Runtime
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
-# System dependencies for flashing, GPIO, and USB
+# picotool et OpenOCD : paquets signés de Debian, branche de version fixée.
+# esptool vient de requirements.txt.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip python3-venv python3-gpiod \
-    gpiod libgpiod-dev libgpiod2 \
-    openocd gdb-multiarch \
-    libusb-1.0-0-dev pkg-config udev \
-    cmake git build-essential ca-certificates \
+    python3 libudev1 ca-certificates \
+    "openocd=0.12.0-3*" "picotool=2.1.1+dfsg-1*" \
     && rm -rf /var/lib/apt/lists/*
 
-# Install esptool system-wide
-RUN pip3 install --break-system-packages esptool
-
-# Compile picotool (requires pico-sdk for recent versions)
-WORKDIR /tmp
-RUN git clone --depth 1 https://github.com/raspberrypi/pico-sdk.git \
-    && git clone --depth 1 https://github.com/raspberrypi/picotool.git \
-    && cd picotool \
-    && mkdir build && cd build \
-    && cmake .. -DPICO_SDK_PATH=/tmp/pico-sdk \
-    && make -j$(nproc) \
-    && make install \
-    && cd / && rm -rf /tmp/picotool /tmp/pico-sdk
-
-# Create application directory and non-root user
-RUN useradd -r -m -s /bin/bash -G dialout,plugdev flashnode \
-    && mkdir -p /opt/flashnode/vault /opt/flashnode/data /opt/flashnode/config \
-    && chown -R flashnode:flashnode /opt/flashnode
+# UID fixe : les groupes d'accès au matériel sont ajoutés par docker-compose.hardware.yml
+RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin flashnode \
+    && mkdir -p /opt/flashnode/vault /opt/flashnode/data /opt/flashnode/import
 
 WORKDIR /opt/flashnode
 
-# Python virtual environment
-RUN python3 -m venv /opt/flashnode/venv
-ENV PATH="/opt/flashnode/venv/bin:$PATH"
-ENV VIRTUAL_ENV="/opt/flashnode/venv"
-
-# Install Python dependencies
-COPY backend/requirements.txt ./backend/
-RUN pip install --no-cache-dir -r ./backend/requirements.txt \
-    && pip install --no-cache-dir aiofiles
-
-# Copy application source
+# Code et dépendances appartiennent à root : le service ne peut pas les modifier.
+COPY --from=python-builder /opt/flashnode/venv ./venv
 COPY backend/ ./backend/
 COPY config/ ./config/
-
-# Copy built frontend
 COPY --from=frontend-builder /build/frontend/dist ./frontend_dist/
 
-# Environment
-ENV GPIO_BACKEND=libgpiod
-ENV VAULT_PATH=/opt/flashnode/vault
-ENV FLASHNODE_HOST=0.0.0.0
-ENV FLASHNODE_PORT=8000
+# Seuls répertoires inscriptibles
+RUN chown -R flashnode:flashnode vault data config
 
-# Expose API + MCP ports
+ENV PATH="/opt/flashnode/venv/bin:/usr/bin:/bin" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    VAULT_PATH=/opt/flashnode/vault \
+    HISTORY_DB=/opt/flashnode/data/history.db \
+    FIRMWARE_IMPORT_DIR=/opt/flashnode/import
+
+USER flashnode
+
 EXPOSE 8000 8001
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/system/status')" || exit 1
+# Lit /healthz : aucun accès au matériel ni à l'historique
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["python3", "backend/healthcheck.py"]
 
-# Note: Container needs to run as root for GPIO/USB access
-# but the app itself is relatively sandboxed
-CMD ["python3", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# main.py vérifie l'adresse d'écoute avant de démarrer. Sans configuration : 127.0.0.1.
+CMD ["python3", "backend/main.py"]
