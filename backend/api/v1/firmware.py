@@ -1,29 +1,29 @@
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 from pydantic import BaseModel
+from core.safe_fetch import FetchError, fetch_firmware
 from core.vault_manager import vault_manager
-from typing import Dict, Any
-import httpx
-import os
+from security import validate_firmware_extension, validate_firmware_name, validate_target
+from settings import load_settings
+from typing import Dict, Any, Optional
+from urllib.parse import urlsplit
 
+# Une entrée refusée lève SecurityError : main.py la traduit en 400 (413 si trop gros).
 router = APIRouter(prefix="/firmware", tags=["Firmwares"])
 
 @router.post("/upload")
 async def upload_firmware(target: str = Form(...), file: UploadFile = File(...)) -> Dict[str, Any]:
     """Uploads a firmware to the vault"""
-    if target.upper() not in ["RP2040", "ESP32"]:
-        raise HTTPException(status_code=400, detail="Invalid target. Must be RP2040 or ESP32.")
-        
-    try:
-        content = await file.read()
-        checksums = vault_manager.save_firmware(target, file.filename, content)
-        return {
-            "status": "success",
-            "filename": file.filename,
-            "target": target.upper(),
-            "checksums": checksums
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    target = validate_target(target)
+    filename = validate_firmware_extension(validate_firmware_name(file.filename))
+    # Un octet de plus que la limite suffit à détecter le dépassement sans tout charger.
+    content = await file.read(vault_manager.max_bytes + 1)
+    checksums = vault_manager.save_firmware(target, filename, content)
+    return {
+        "status": "success",
+        "filename": filename,
+        "target": target,
+        "checksums": checksums
+    }
 
 @router.get("/list")
 async def list_firmwares() -> Dict[str, Any]:
@@ -53,34 +53,31 @@ async def delete_firmware(target: str, filename: str) -> Dict[str, Any]:
 class FetchURLRequest(BaseModel):
     url: str
     target: str
-    filename: str = None
+    filename: Optional[str] = None
 
 @router.post("/fetch-url")
 async def fetch_firmware_from_url(request: FetchURLRequest) -> Dict[str, Any]:
-    """Downloads a firmware from a remote URL and stores it in the vault"""
-    if request.target.upper() not in ["RP2040", "ESP32"]:
-        raise HTTPException(status_code=400, detail="Invalid target. Must be RP2040 or ESP32.")
+    """Downloads a firmware over HTTPS from an allowed host (disabled by default)"""
+    settings = load_settings()
+    target = validate_target(request.target)
     
     # Derive filename from URL if not provided
-    filename = request.filename or request.url.split("/")[-1].split("?")[0]
-    if not filename:
-        raise HTTPException(status_code=400, detail="Could not determine filename from URL. Please provide one.")
+    try:
+        filename = request.filename or urlsplit(request.url).path.rsplit("/", 1)[-1]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid URL")
+    validate_firmware_extension(validate_firmware_name(filename))
     
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.get(request.url)
-            response.raise_for_status()
-            content = response.content
-        
-        checksums = vault_manager.save_firmware(request.target, filename, content)
-        return {
-            "status": "success",
-            "filename": filename,
-            "target": request.target.upper(),
-            "size_bytes": len(content),
-            "checksums": checksums
-        }
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=502, detail=f"Remote server error: {e.response.status_code}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        content = await fetch_firmware(request.url, settings.fetch_allowed_hosts, vault_manager.max_bytes)
+    except FetchError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    
+    checksums = vault_manager.save_firmware(target, filename, content)
+    return {
+        "status": "success",
+        "filename": filename,
+        "target": target,
+        "size_bytes": len(content),
+        "checksums": checksums
+    }

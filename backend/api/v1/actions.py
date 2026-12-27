@@ -1,12 +1,15 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Dict, Any, Optional
-import asyncio
+import logging
 import time
 
 from core.vault_manager import vault_manager
 from core.history_db import history_db
 from ws.connection_manager import manager
+from security import SecurityError, validate_target, validate_tool
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/action", tags=["Actions"])
 
@@ -77,148 +80,88 @@ class VerifyRequest(BaseModel):
     target: str
     firmware: str
     port: Optional[str] = None
+    flash_address: str = "0x1000"
 
 class ResetRequest(BaseModel):
     target: str
 
 
 # ---- Endpoints ----
+# Une entrée refusée lève SecurityError avant tout processus : main.py la traduit en 400.
+def _find_firmware(target: str, firmware: str) -> str:
+    fw_path = vault_manager.get_firmware_path(target, firmware)
+    if not fw_path:
+        raise HTTPException(status_code=404, detail="Firmware not found")
+    return fw_path
+
+
+async def _run_action(label: str, tool: str, target: str, firmware: Optional[str], operation) -> Dict[str, Any]:
+    """Lance l'opération, tient l'état et l'historique à jour."""
+    _set_action_state("running", tool, target, firmware)
+    start_time = time.time()
+    try:
+        success = await operation
+    except SecurityError as e:
+        _set_action_state("error")
+        history_db.log_operation("REFUSED", f"{label} {target} ({tool})", details=str(e))
+        raise
+    except Exception as e:
+        logger.exception(f"{label} {target} failed")
+        _set_action_state("error")
+        history_db.log_operation("ERROR", f"{label} {target}", details=str(e))
+        raise HTTPException(status_code=500, detail=f"{label} failed. See the server logs.")
+    
+    duration = round(time.time() - start_time, 2)
+    status = "SUCCESS" if success else "FAILED"
+    _set_action_state(status.lower())
+    history_db.log_operation(status, f"{label} {target} ({tool})", target=firmware, duration_s=duration)
+    return {"status": status.lower(), "duration_s": duration}
+
+
 @router.post("/flash")
 async def flash_single(request: FlashRequest):
     """Flashes a single device"""
-    fw_path = vault_manager.get_firmware_path(request.target, request.firmware)
-    if not fw_path:
-        raise HTTPException(status_code=404, detail="Firmware not found")
+    tool = validate_tool(request.tool)
+    target = validate_target(request.target)
+    fw_path = _find_firmware(target, request.firmware)
+    runner = _get_runner(tool)
     
-    runner = _get_runner(request.tool)
-    if not runner:
-        raise HTTPException(status_code=400, detail=f"Tool {request.tool} unsupported.")
-    
-    _set_action_state("running", request.tool, request.target, request.firmware)
-    start_time = time.time()
-    
-    try:
-        if request.tool == "picotool":
-            success = await runner.flash(fw_path)
-        elif request.tool == "esptool":
-            success = await runner.flash(fw_path, request.port or "/dev/ttyUSB0", request.baudrate)
-        elif request.tool == "openocd":
-            success = await runner.flash(fw_path, request.interface_cfg, request.target_cfg, request.adapter_speed)
-        else:
-            success = False
-        
-        duration = round(time.time() - start_time, 2)
-        status = "SUCCESS" if success else "FAILED"
-        _set_action_state(status.lower())
-        history_db.log_operation(status, f"Flash {request.target} ({request.tool})", 
-                                 target=request.firmware, duration_s=duration)
-        return {"status": status.lower(), "duration_s": duration}
-    except Exception as e:
-        _set_action_state("error")
-        history_db.log_operation("ERROR", f"Flash {request.target}", details=str(e))
-        raise HTTPException(status_code=500, detail=str(e))
+    if tool == "picotool":
+        operation = runner.flash(fw_path)
+    elif tool == "esptool":
+        operation = runner.flash(fw_path, request.port or "/dev/ttyUSB0", request.baudrate)
+    else:
+        operation = runner.flash(fw_path, request.interface_cfg, request.target_cfg, request.adapter_speed)
+    return await _run_action("Flash", tool, target, request.firmware, operation)
 
 
 @router.post("/erase")
 async def erase_flash(request: EraseRequest):
     """Erases the flash memory of a target device"""
-    _set_action_state("running", request.tool, request.target)
-    start_time = time.time()
-    
-    try:
-        if request.tool == "esptool":
-            cmd = ["esptool.py"]
-            if request.port:
-                cmd.extend(["--port", request.port])
-            cmd.extend(["--chip", "auto", "erase_flash"])
-            
-            from core.flasher.base import BaseFlasher
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT
-            )
-            stdout, _ = await process.communicate()
-            output = stdout.decode('utf-8', errors='replace')
-            await _ws_output_callback(output)
-            success = process.returncode == 0
-        elif request.tool == "picotool":
-            # picotool doesn't have a dedicated erase, but we can load an empty binary
-            # For now, return not supported
-            raise HTTPException(status_code=501, detail="Erase via picotool not directly supported. Use flash with empty binary.")
-        else:
-            raise HTTPException(status_code=400, detail=f"Tool {request.tool} unsupported for erase.")
-        
-        duration = round(time.time() - start_time, 2)
-        status = "SUCCESS" if success else "FAILED"
-        _set_action_state(status.lower())
-        history_db.log_operation(status, f"Erase {request.target} ({request.tool})", duration_s=duration)
-        return {"status": status.lower(), "duration_s": duration}
-    except HTTPException:
-        raise
-    except Exception as e:
-        _set_action_state("error")
-        history_db.log_operation("ERROR", f"Erase {request.target}", details=str(e))
-        raise HTTPException(status_code=500, detail=str(e))
+    tool = validate_tool(request.tool)
+    target = validate_target(request.target)
+    if tool == "picotool":
+        # picotool doesn't have a dedicated erase, but we can load an empty binary
+        raise HTTPException(status_code=501, detail="Erase via picotool not directly supported. Use flash with empty binary.")
+    if tool != "esptool":
+        raise HTTPException(status_code=400, detail=f"Tool {tool} unsupported for erase.")
+    return await _run_action("Erase", tool, target, None, _get_runner(tool).erase(request.port))
 
 
 @router.post("/verify")
 async def verify_flash(request: VerifyRequest):
     """Verifies firmware on device without re-flashing"""
-    fw_path = vault_manager.get_firmware_path(request.target, request.firmware)
-    if not fw_path:
-        raise HTTPException(status_code=404, detail="Firmware not found")
-    
-    _set_action_state("running", request.tool, request.target, request.firmware)
-    start_time = time.time()
-    
-    try:
-        if request.tool == "esptool":
-            cmd = ["esptool.py"]
-            if request.port:
-                cmd.extend(["--port", request.port])
-            cmd.extend(["--chip", "auto", "verify_flash", fw_path])
-            
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT
-            )
-            stdout, _ = await process.communicate()
-            output = stdout.decode('utf-8', errors='replace')
-            await _ws_output_callback(output)
-            success = process.returncode == 0
-        elif request.tool == "openocd":
-            cmd = [
-                "openocd",
-                "-f", "interface/cmsis-dap.cfg",
-                "-f", "target/rp2040.cfg",
-                "-c", f"verify_image {fw_path}",
-                "-c", "exit"
-            ]
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT
-            )
-            stdout, _ = await process.communicate()
-            output = stdout.decode('utf-8', errors='replace')
-            await _ws_output_callback(output)
-            success = process.returncode == 0
-        else:
-            raise HTTPException(status_code=400, detail=f"Tool {request.tool} unsupported for verify.")
-        
-        duration = round(time.time() - start_time, 2)
-        status = "SUCCESS" if success else "FAILED"
-        _set_action_state(status.lower())
-        history_db.log_operation(status, f"Verify {request.target} ({request.tool})", 
-                                 target=request.firmware, duration_s=duration)
-        return {"status": status.lower(), "duration_s": duration}
-    except HTTPException:
-        raise
-    except Exception as e:
-        _set_action_state("error")
-        raise HTTPException(status_code=500, detail=str(e))
+    tool = validate_tool(request.tool)
+    target = validate_target(request.target)
+    if tool == "picotool":
+        raise HTTPException(status_code=400, detail=f"Tool {tool} unsupported for verify.")
+    fw_path = _find_firmware(target, request.firmware)
+    runner = _get_runner(tool)
+    if tool == "esptool":
+        operation = runner.verify(fw_path, request.port, request.flash_address)
+    else:
+        operation = runner.verify(fw_path)
+    return await _run_action("Verify", tool, target, request.firmware, operation)
 
 
 @router.post("/reset")

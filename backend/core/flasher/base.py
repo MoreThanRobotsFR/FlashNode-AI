@@ -28,11 +28,12 @@ class BaseFlasher(ABC):
         """Returns True if the CLI tool is on PATH, False otherwise."""
         return shutil.which(tool_name) is not None
 
-    async def _run_command(self, cmd: list) -> bool:
+    async def _run_command(self, cmd: list, cwd: Optional[str] = None) -> bool:
         """Runs a command and streams its output"""
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
+                cwd=cwd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT
             )

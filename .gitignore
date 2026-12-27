@@ -63,6 +63,8 @@ vault/*
 !vault/.gitkeep
 data/*
 !data/.gitkeep
+import/*
+!import/.gitkeep
 
 # Python
 test_mcp.py

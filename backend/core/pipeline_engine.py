@@ -4,6 +4,7 @@ from typing import Dict, Any, Callable, Awaitable, Optional
 from .history_db import history_db
 from .gpio.sequences import sequence_runner
 from .gpio.power_rails import power_rails
+from security import validate_port
 # We will import flashers dynamically based on step requirements
 
 logger = logging.getLogger(__name__)
@@ -111,7 +112,7 @@ class PipelineEngine:
         elif action == "erase":
             tool = step.get("tool", "esptool")
             if tool == "esptool":
-                port = step.get("port", "/dev/ttyUSB0")
+                port = validate_port(step.get("port", "/dev/ttyUSB0"))
                 cmd = ["esptool.py", "--port", port, "--chip", "auto", "erase_flash"]
                 process = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -132,6 +133,8 @@ class PipelineEngine:
             
         elif action == "monitor_serial":
             port = step.get("port")
+            if port is not None:
+                validate_port(port)  # hors du try : un chemin refusé n'est pas simulé
             expected = step.get("expected_output", "")
             timeout_ms = step.get("timeout_ms", 10000)
             

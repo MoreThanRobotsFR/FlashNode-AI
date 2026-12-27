@@ -1,12 +1,11 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from dotenv import load_dotenv
 import logging
 import os
 import sys
-import subprocess
 from contextlib import asynccontextmanager
 
 # Load environment variables from .env file FIRST
@@ -14,6 +13,10 @@ load_dotenv()
 
 # We can import our modules locally after env load
 from core.gpio.factory import get_gpio_backend
+from core.mcp_supervisor import McpSupervisor
+from healthcheck import local_url
+from security import FirmwareTooLarge, SecurityError, resolve_inside
+from settings import load_settings
 
 # Import Routers
 from api.v1.firmware import router as firmware_router
@@ -34,29 +37,23 @@ from ws.pipeline_ws import router as pipeline_ws_router
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+settings = load_settings()
+mcp_supervisor = McpSupervisor(
+    # Same python executable, so it runs in the same environment (e.g. venv)
+    [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_server.py"), "--sse"],
+    local_url(settings.mcp_host, settings.mcp_port),
+)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Start the MCP Server as a background process
-    logger.info("Starting MCP Server in SSE HTTP mode...")
-    mcp_path = os.path.join(os.path.dirname(__file__), "mcp_server.py")
-    
-    # We pass the same python executable so it runs in the same environment (e.g. venv)
-    mcp_process = subprocess.Popen(
-        [sys.executable, mcp_path, "--sse"],
-        env=os.environ.copy()
-    )
-    logger.info(f"MCP Server started with PID {mcp_process.pid} on port 8001")
+    if settings.mcp_enabled:
+        mcp_supervisor.start()
+    else:
+        logger.info("MCP Server disabled (MCP_ENABLED=false)")
     
     yield  # The main FastAPI backend runs here
     
-    # Shutdown the MCP Server when FastAPI shuts down
-    logger.info("Shutting down MCP Server...")
-    mcp_process.terminate()
-    try:
-        mcp_process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        logger.warning("MCP Server did not terminate gracefully, killing it...")
-        mcp_process.kill()
+    await mcp_supervisor.stop()
 
 app = FastAPI(
     title="FlashNode-AI API",
@@ -73,6 +70,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Une entrée refusée par security.py n'est jamais une erreur serveur.
+@app.exception_handler(SecurityError)
+async def refused_input(request: Request, exc: SecurityError):
+    return JSONResponse({"detail": str(exc)}, status_code=413 if isinstance(exc, FirmwareTooLarge) else 400)
+
+# Sonde sans effet de bord ni information interne.
+@app.get("/healthz", include_in_schema=False)
+async def healthz():
+    mcp = "disabled" if not settings.mcp_enabled else "ok" if mcp_supervisor.healthy else "down"
+    return JSONResponse({"status": "ok", "mcp": mcp}, status_code=503 if mcp == "down" else 200)
 
 # Include Routers
 app.include_router(firmware_router, prefix="/api/v1")
@@ -121,9 +129,13 @@ if _frontend_dist:
         # Don't intercept API or WS routes
         if full_path.startswith(("api/", "ws/", "docs", "openapi.json", "redoc")):
             return {"detail": "Not found"}
-        # Try to serve a static file first
-        static_file = os.path.join(_frontend_dist, full_path)
-        if os.path.isfile(static_file):
+        # Try to serve a static file first. Vite ne place que des fichiers à la racine
+        # (le reste est sous /assets) : tout chemin composé retombe sur index.html.
+        try:
+            static_file = resolve_inside(_frontend_dist, full_path)
+        except SecurityError:
+            static_file = None
+        if static_file and os.path.isfile(static_file):
             return FileResponse(static_file)
         # Fallback to index.html for SPA routing
         return FileResponse(os.path.join(_frontend_dist, "index.html"))
@@ -134,7 +146,13 @@ else:
     def read_root():
         return {"message": "Welcome to FlashNode-AI API", "docs": "/docs"}
 
-# Run the app directly if executed (for dev)
+# Seul point d'entrée prévu (Docker, systemd, dev) : l'écoute est contrôlée ici.
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    try:
+        settings.check_exposure(settings.bind)
+    except SecurityError as e:
+        logger.error(e)
+        sys.exit(1)
+    uvicorn.run(app, host=settings.bind, port=settings.port)
+

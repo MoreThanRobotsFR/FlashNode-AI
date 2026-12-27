@@ -4,7 +4,7 @@ Model Context Protocol server exposing 15 tools for AI-driven hardware programmi
 
 Supports two transport modes:
   - stdio  : For Claude Desktop launching the script locally
-  - sse    : For remote network access (HTTP SSE on port 8001)
+  - sse    : HTTP SSE on 127.0.0.1:8001 (no authentication yet: loopback only)
 
 Usage:
   python mcp_server.py              # stdio mode (default)
@@ -32,6 +32,7 @@ import psutil
 import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from mcp.server.transport_security import TransportSecuritySettings
 
 # FlashNode-AI Core Modules
 from core.device_scanner import device_scanner
@@ -41,6 +42,23 @@ from core.gpio.power_rails import power_rails
 from core.gpio.sequences import sequence_runner
 from core.pipeline_engine import pipeline_engine
 from core.gpio.factory import get_gpio_backend
+from core.serial_ports import list_serial_ports
+from security import (
+    CHIPS,
+    SecurityError,
+    read_regular_file,
+    resolve_inside,
+    validate_baudrate,
+    validate_firmware_extension,
+    validate_firmware_name,
+    validate_port,
+    validate_target,
+    validate_tool,
+)
+from settings import load_settings
+
+# Seul répertoire lu par l'outil upload_firmware.
+IMPORT_DIR = os.environ.get("FIRMWARE_IMPORT_DIR") or str(_script_dir.parent / "import")
 
 # Configure logging to use stderr so it doesn't pollute the stdio MCP transport (which uses stdout).
 logging.basicConfig(
@@ -49,8 +67,6 @@ logging.basicConfig(
     stream=sys.stderr
 )
 logger = logging.getLogger("mcp_server")
-
-app = Server("flashnode-ai")
 
 # ─────────────────────────────────────────────────
 # State tracking for flash and pipeline operations
@@ -126,7 +142,6 @@ async def _pipeline_progress_callback(pipeline_id, step_idx, total, status, step
 # ─────────────────────────────────────────────────
 # MCP Resources (4 resources)
 # ─────────────────────────────────────────────────
-@app.list_resources()
 async def list_resources() -> list[types.Resource]:
     return [
         types.Resource(
@@ -156,7 +171,6 @@ async def list_resources() -> list[types.Resource]:
     ]
 
 
-@app.read_resource()
 async def read_resource(uri: str) -> str:
     if uri == "flashnode://vault/firmwares":
         return json.dumps(vault_manager.list_firmwares(), indent=2)
@@ -173,7 +187,6 @@ async def read_resource(uri: str) -> str:
 # ─────────────────────────────────────────────────
 # MCP Tools — 17 tools
 # ─────────────────────────────────────────────────
-@app.list_tools()
 async def list_tools() -> list[types.Tool]:
     return [
         types.Tool(
@@ -188,11 +201,11 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="upload_firmware",
-            description="Upload a firmware file to the Vault from a local file path on the Rock 5C.",
+            description="Copy a firmware file into the Vault from the import directory of the Rock 5C (FIRMWARE_IMPORT_DIR). Other paths are refused.",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Absolute path to the firmware file on the Rock 5C filesystem"},
+                    "path": {"type": "string", "description": "File name inside the import directory, without any directory (e.g. main.uf2)"},
                     "target": {"type": "string", "enum": ["RP2040", "ESP32"], "description": "Target MCU: 'RP2040' or 'ESP32'"}
                 },
                 "required": ["path", "target"]
@@ -250,7 +263,7 @@ async def list_tools() -> list[types.Tool]:
                 "properties": {
                     "firmware": {"type": "string", "description": "Name of the firmware file in the vault (e.g., main.uf2)"},
                     "tool": {"type": "string", "enum": ["picotool", "openocd"], "description": "Flashing tool (default: picotool)"},
-                    "interface": {"type": "string", "description": "For OpenOCD: 'usb' or 'swd' (default: usb)"}
+                    "interface": {"type": "string", "enum": ["usb", "swd"], "description": "For OpenOCD: 'usb' or 'swd' (default: usb)"}
                 },
                 "required": ["firmware"]
             }
@@ -262,9 +275,9 @@ async def list_tools() -> list[types.Tool]:
                 "type": "object",
                 "properties": {
                     "firmware": {"type": "string", "description": "Name of the firmware file in the vault"},
-                    "port": {"type": "string", "description": "Serial port (e.g. /dev/ttyUSB0 or COM5)"},
+                    "port": {"type": "string", "description": "Connected serial port: /dev/ttyUSB*, /dev/ttyACM* or /dev/serial/by-id/*"},
                     "baud": {"type": "integer", "description": "Baudrate (default: 921600)"},
-                    "chip": {"type": "string", "description": "ESP chip type (default: esp32)"},
+                    "chip": {"type": "string", "enum": list(CHIPS), "description": "ESP chip type (default: esp32)"},
                     "flash_address": {"type": "string", "description": "Flash address offset (default: 0x1000)"}
                 },
                 "required": ["firmware", "port"]
@@ -292,7 +305,7 @@ async def list_tools() -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "port": {"type": "string", "description": "Serial port path (e.g., /dev/ttyUSB0 or COM5)"},
+                    "port": {"type": "string", "description": "Connected serial port: /dev/ttyUSB*, /dev/ttyACM* or /dev/serial/by-id/*"},
                     "duration_s": {"type": "integer", "description": "How many seconds to listen (default: 5, max: 30)"},
                     "baudrate": {"type": "integer", "description": "Baudrate (default: 115200)"}
                 },
@@ -372,7 +385,6 @@ def _read_serial_sync(port: str, duration_s: int, baudrate: int) -> str:
 # ─────────────────────────────────────────────────
 # Tool Handlers
 # ─────────────────────────────────────────────────
-@app.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
     logger.info(f"MCP Tool called: {name} | args: {arguments}")
 
@@ -396,20 +408,9 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
             return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
 
         elif name == "upload_firmware":
-            path = arguments["path"]
-            target = arguments["target"].upper()
-
-            if not os.path.exists(path):
-                return [types.TextContent(type="text", text=f"Error: File not found at {path}")]
-
-            # Validate file extension
-            valid_ext = ('.bin', '.uf2', '.elf', '.hex')
-            if not path.lower().endswith(valid_ext):
-                return [types.TextContent(type="text", text=f"Error: Invalid firmware file type. Accepted: {', '.join(valid_ext)}")]
-
-            filename = os.path.basename(path)
-            with open(path, "rb") as f:
-                content = f.read()
+            target = validate_target(arguments["target"])
+            filename = validate_firmware_extension(validate_firmware_name(arguments["path"]))
+            content = read_regular_file(resolve_inside(IMPORT_DIR, filename), vault_manager.max_bytes)
 
             checksums = vault_manager.save_firmware(target, filename, content)
             size_kb = round(len(content) / 1024, 1)
@@ -417,7 +418,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
 
         elif name == "verify_firmware_integrity":
             fw_name = arguments["firmware"]
-            target = arguments.get("target", "RP2040").upper()
+            target = validate_target(arguments.get("target", "RP2040"))
 
             checksums = vault_manager.get_checksums(target, fw_name)
             if not checksums:
@@ -441,7 +442,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
 
         elif name == "delete_firmware":
             fw_name = arguments["firmware"]
-            target = arguments["target"].upper()
+            target = validate_target(arguments["target"])
             success = vault_manager.delete_firmware(target, fw_name)
             if success:
                 return [types.TextContent(type="text", text=f"Deleted {fw_name} from {target} vault.")]
@@ -478,7 +479,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
         # ── Flash Operations ──
         elif name == "flash_rp2040":
             fw_name = arguments["firmware"]
-            tool = arguments.get("tool", "picotool")
+            tool = validate_tool(arguments.get("tool", "picotool"), ("picotool", "openocd"))
 
             fw_path = vault_manager.get_firmware_path("RP2040", fw_name)
             if not fw_path:
@@ -586,9 +587,9 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
 
         # ── Serial Monitoring ──
         elif name == "stream_serial_logs":
-            port = arguments["port"]
+            port = validate_port(arguments["port"], list_serial_ports())
             duration_s = min(arguments.get("duration_s", 5), 30)  # Cap at 30s
-            baudrate = arguments.get("baudrate", 115200)
+            baudrate = validate_baudrate(arguments.get("baudrate", 115200))
 
             try:
                 output = await asyncio.to_thread(_read_serial_sync, port, duration_s, baudrate)
@@ -637,9 +638,46 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
         else:
             return [types.TextContent(type="text", text=f"Unknown tool: {name}. Use list_tools() to see available tools.")]
 
+    except SecurityError as e:
+        logger.warning(f"MCP Tool {name} refused: {e}")
+        return [types.TextContent(type="text", text=f"Error: {e}")]
     except Exception as e:
         logger.error(f"Error executing tool {name}: {e}", exc_info=True)
         return [types.TextContent(type="text", text=f"Error executing {name}: {str(e)}")]
+
+
+# ─────────────────────────────────────────────────
+# Adaptateurs du SDK MCP 2.x : les gestionnaires sont passés au constructeur
+# (les décorateurs @app.list_tools() de la 1.x n'existent plus).
+# ─────────────────────────────────────────────────
+async def _on_list_resources(ctx, params) -> types.ListResourcesResult:
+    return types.ListResourcesResult(resources=await list_resources())
+
+
+async def _on_read_resource(ctx, params) -> types.ReadResourceResult:
+    uri = str(params.uri)
+    return types.ReadResourceResult(contents=[
+        types.TextResourceContents(uri=uri, mimeType="application/json", text=await read_resource(uri))
+    ])
+
+
+async def _on_list_tools(ctx, params) -> types.ListToolsResult:
+    return types.ListToolsResult(tools=await list_tools())
+
+
+async def _on_call_tool(ctx, params) -> types.CallToolResult:
+    content = await call_tool(params.name, params.arguments or {})
+    # Les outils signalent leurs échecs par un texte "Error..." : le client doit le voir comme tel.
+    return types.CallToolResult(content=content, isError=content[0].text.startswith("Error"))
+
+
+app = Server(
+    "flashnode-ai",
+    on_list_resources=_on_list_resources,
+    on_read_resource=_on_read_resource,
+    on_list_tools=_on_list_tools,
+    on_call_tool=_on_call_tool,
+)
 
 
 # ─────────────────────────────────────────────────
@@ -652,41 +690,54 @@ async def run_stdio():
         await app.run(read_stream, write_stream, app.create_initialization_options())
 
 
-async def run_sse(host: str = "0.0.0.0", port: int = 8001):
-    """Run MCP server with SSE transport (for remote network access)."""
+def build_sse_app(allowed_hosts: List[str]):
+    """Application HTTP du mode SSE."""
     from mcp.server.sse import SseServerTransport
     from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
     from starlette.routing import Route, Mount
+
+    # Host et Origin contrôlés : un site ouvert dans le navigateur de l'opérateur ne peut
+    # pas joindre le MCP local, même par DNS rebinding.
+    sse = SseServerTransport("/messages/", security_settings=TransportSecuritySettings(allowed_hosts=allowed_hosts))
+
+    class SseEndpoint:
+        """Application ASGI : le transport envoie lui-même toute la réponse, refus compris."""
+
+        async def __call__(self, scope, receive, send):
+            try:
+                async with sse.connect_sse(scope, receive, send) as streams:
+                    await app.run(streams[0], streams[1], app.create_initialization_options())
+            except ValueError as e:
+                logger.warning(f"SSE connection refused: {e}")
+
+    async def healthz(request):
+        return JSONResponse({"status": "ok"})
+
+    return Starlette(routes=[
+        Route("/sse", endpoint=SseEndpoint(), methods=["GET"]),
+        Route("/healthz", endpoint=healthz, methods=["GET"]),
+        Mount("/messages/", app=sse.handle_post_message),
+    ])
+
+
+async def run_sse():
+    """Run MCP server with SSE transport. Même règle d'exposition que l'API."""
     import uvicorn
 
-    sse = SseServerTransport("/messages/")
-
-    async def handle_sse(scope, receive, send):
-        async with sse.connect_sse(
-            scope, receive, send
-        ) as streams:
-            await app.run(streams[0], streams[1], app.create_initialization_options())
-
-    starlette_app = Starlette(
-        debug=False,
-        routes=[
-            Route("/sse", endpoint=handle_sse),
-            Mount("/messages/", app=sse.handle_post_message),
-        ],
-    )
+    settings = load_settings()
+    host, port = settings.mcp_host, settings.mcp_port
+    settings.check_exposure(host)
 
     logger.info(f"Starting MCP server in SSE mode on {host}:{port}")
-    config = uvicorn.Config(starlette_app, host=host, port=port, log_level="info")
-    server = uvicorn.Server(config)
-    await server.serve()
+    starlette_app = build_sse_app(["127.0.0.1:*", "localhost:*", "[::1]:*"])
+    await uvicorn.Server(uvicorn.Config(starlette_app, host=host, port=port, log_level="info")).serve()
 
 
 if __name__ == "__main__":
     try:
         if "--sse" in sys.argv:
-            host = os.environ.get("MCP_HOST", "0.0.0.0")
-            port = int(os.environ.get("MCP_PORT", "8001"))
-            asyncio.run(run_sse(host, port))
+            asyncio.run(run_sse())
         else:
             asyncio.run(run_stdio())
     except Exception as e:

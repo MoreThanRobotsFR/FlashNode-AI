@@ -11,9 +11,8 @@ class HistoryDB:
         if db_path is None:
             # Default to data/history.db at the root of the project
             base_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-            data_dir = os.path.join(base_dir, "data")
-            os.makedirs(data_dir, exist_ok=True)
-            db_path = os.path.join(data_dir, "history.db")
+            db_path = os.environ.get("HISTORY_DB") or os.path.join(base_dir, "data", "history.db")
+            os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
             
         self.db_path = db_path
         self._init_db()

@@ -1,3 +1,4 @@
+from security import validate_firmware_path
 from .base import BaseFlasher
 
 class PicotoolRunner(BaseFlasher):
@@ -6,7 +7,7 @@ class PicotoolRunner(BaseFlasher):
             "picotool",
             "load",
             "-x",
-            firmware_path
+            validate_firmware_path(firmware_path)
         ]
         
         await self._emit_output(f"Starting picotool: {' '.join(cmd)}")

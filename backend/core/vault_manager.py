@@ -1,25 +1,69 @@
 import os
 import hashlib
 import logging
+import stat
+import tempfile
 from typing import List, Dict, Optional
+
+from security import (
+    TARGETS,
+    FirmwareTooLarge,
+    SecurityError,
+    resolve_inside,
+    validate_firmware_extension,
+    validate_firmware_name,
+    validate_target,
+)
+from settings import load_settings
 
 logger = logging.getLogger(__name__)
 
 class VaultManager:
-    def __init__(self, vault_path: str = None):
+    """
+    Coffre de firmwares. Toutes les méthodes publiques lèvent `SecurityError` si la cible
+    ou le nom est refusé : aucun appelant (API, MCP, pipeline) ne peut sortir du coffre.
+    """
+
+    def __init__(self, vault_path: str = None, max_bytes: int = None):
         if vault_path is None:
             # Default to project_root/vault
-            base_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+            base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             vault_path = os.environ.get("VAULT_PATH", os.path.join(base_dir, "vault"))
         
-        self.vault_path = vault_path
+        self.vault_path = os.path.realpath(vault_path)
+        self.max_bytes = max_bytes or load_settings().max_firmware_bytes
         self._init_vault()
 
     def _init_vault(self):
-        os.makedirs(self.vault_path, exist_ok=True)
-        os.makedirs(os.path.join(self.vault_path, "RP2040"), exist_ok=True)
-        os.makedirs(os.path.join(self.vault_path, "ESP32"), exist_ok=True)
+        for target in TARGETS:
+            os.makedirs(os.path.join(self.vault_path, target), exist_ok=True)
         logger.info(f"VaultManager initialized at {self.vault_path}")
+
+    def _target_dir(self, target: str) -> str:
+        """Répertoire d'une cible. Un lien symbolique à la place du répertoire est refusé."""
+        return resolve_inside(self.vault_path, validate_target(target))
+
+    def _entry_path(self, target: str, filename: str) -> str:
+        return resolve_inside(self._target_dir(target), validate_firmware_name(filename))
+
+    @staticmethod
+    def _write_atomic(directory: str, filename: str, content: bytes):
+        """
+        Fichier temporaire (O_EXCL) dans le même répertoire, puis renommage.
+
+        `os.replace` remplace un éventuel lien posé entre-temps au lieu de le suivre, et
+        aucun lecteur ne voit un firmware à moitié écrit.
+        """
+        fd, tmp_path = tempfile.mkstemp(prefix=".upload-", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, os.path.join(directory, filename))
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
 
     def _calculate_checksum(self, filepath: str, algorithm: str = 'md5') -> str:
         """Calculates the checksum of a file."""
@@ -34,109 +78,88 @@ class VaultManager:
 
     def save_firmware(self, target: str, filename: str, content: bytes) -> Dict[str, str]:
         """Saves firmware and generates md5 and sha256 checksums."""
-        target_dir = os.path.join(self.vault_path, target.upper())
-        if not os.path.exists(target_dir):
-            raise ValueError(f"Invalid target: {target}. Must be RP2040 or ESP32")
+        target_dir = self._target_dir(target)
+        self._entry_path(target, filename)
+        validate_firmware_extension(filename)
+        if len(content) > self.max_bytes:
+            raise FirmwareTooLarge(f"Firmware larger than {self.max_bytes} bytes")
 
-        filepath = os.path.join(target_dir, filename)
-        
-        with open(filepath, "wb") as f:
-            f.write(content)
-
-        # Generate checksums
-        md5_hash = self._calculate_checksum(filepath, 'md5')
-        sha256_hash = self._calculate_checksum(filepath, 'sha256')
-
-        with open(f"{filepath}.md5", "w") as f:
-            f.write(md5_hash)
-            
-        with open(f"{filepath}.sha256", "w") as f:
-            f.write(sha256_hash)
+        checksums = {
+            "md5": hashlib.md5(content).hexdigest(),
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
+        self._write_atomic(target_dir, filename, content)
+        for algorithm, digest in checksums.items():
+            self._write_atomic(target_dir, f"{filename}.{algorithm}", digest.encode("ascii"))
             
         logger.info(f"Saved firmware {filename} to {target_dir}")
-        return {"md5": md5_hash, "sha256": sha256_hash}
+        return checksums
 
     def list_firmwares(self) -> Dict[str, List[Dict]]:
         """Lists all firmwares and their details."""
-        result = {"RP2040": [], "ESP32": []}
+        result = {target: [] for target in TARGETS}
         
-        for target in ["RP2040", "ESP32"]:
-            target_dir = os.path.join(self.vault_path, target)
-            if not os.path.exists(target_dir):
-                continue
-                
-            for filename in os.listdir(target_dir):
-                if filename.endswith(".md5") or filename.endswith(".sha256"):
+        for target in TARGETS:
+            for filename in sorted(os.listdir(self._target_dir(target))):
+                if filename.startswith(".") or filename.endswith((".md5", ".sha256")):
                     continue
-                    
-                filepath = os.path.join(target_dir, filename)
-                size = os.path.getsize(filepath)
-                
-                # Check for cached checksums
-                md5 = None
-                if os.path.exists(f"{filepath}.md5"):
-                    with open(f"{filepath}.md5", "r") as f:
-                        md5 = f.read().strip()
-                else:
-                    md5 = self._calculate_checksum(filepath, 'md5')
+                try:
+                    filepath = self.get_firmware_path(target, filename)
+                except SecurityError:
+                    # Dépôt manuel : inutilisable par l'API, donc signalé plutôt qu'affiché.
+                    logger.warning(f"Ignored vault entry with a refused name in {target}: {filename!r}")
+                    continue
+                if not filepath:
+                    continue
 
                 result[target].append({
                     "filename": filename,
                     "target": target,
-                    "size_bytes": size,
-                    "md5": md5
+                    "size_bytes": os.path.getsize(filepath),
+                    "md5": self._stored_checksum(target, filename, "md5")
                 })
                 
         return result
+
+    def _stored_checksum(self, target: str, filename: str, algorithm: str) -> str:
+        """Empreinte enregistrée à l'upload, recalculée si le fichier annexe manque."""
+        filepath = self._entry_path(target, filename)
+        sidecar = resolve_inside(self._target_dir(target), f"{filename}.{algorithm}")
+        if os.path.exists(sidecar):
+            with open(sidecar, "r") as f:
+                return f.read().strip()
+        return self._calculate_checksum(filepath, algorithm)
         
     def get_firmware_path(self, target: str, filename: str) -> Optional[str]:
-        target_dir = os.path.join(self.vault_path, target.upper())
-        filepath = os.path.join(target_dir, filename)
-        if os.path.exists(filepath):
-            return filepath
+        filepath = self._entry_path(target, filename)
+        try:
+            if stat.S_ISREG(os.lstat(filepath).st_mode):
+                return filepath
+        except FileNotFoundError:
+            pass
         return None
 
     def get_checksums(self, target: str, filename: str) -> Optional[Dict[str, str]]:
         """Returns MD5 and SHA256 checksums for a specific firmware."""
-        filepath = self.get_firmware_path(target, filename)
-        if not filepath:
+        if not self.get_firmware_path(target, filename):
             return None
-        
-        md5 = None
-        sha256 = None
-        
-        # Try cached checksums first
-        if os.path.exists(f"{filepath}.md5"):
-            with open(f"{filepath}.md5", "r") as f:
-                md5 = f.read().strip()
-        else:
-            md5 = self._calculate_checksum(filepath, 'md5')
-            
-        if os.path.exists(f"{filepath}.sha256"):
-            with open(f"{filepath}.sha256", "r") as f:
-                sha256 = f.read().strip()
-        else:
-            sha256 = self._calculate_checksum(filepath, 'sha256')
-        
-        return {"md5": md5, "sha256": sha256}
+        return {algorithm: self._stored_checksum(target, filename, algorithm) for algorithm in ("md5", "sha256")}
 
     def delete_firmware(self, target: str, filename: str) -> bool:
         """Deletes a firmware and its checksum files."""
-        target_dir = os.path.join(self.vault_path, target.upper())
-        filepath = os.path.join(target_dir, filename)
-        
-        if not os.path.exists(filepath):
+        filepath = self.get_firmware_path(target, filename)
+        if not filepath:
             return False
             
         try:
+            # `os.remove` supprime l'entrée elle-même, jamais la cible d'un lien.
             os.remove(filepath)
-            if os.path.exists(f"{filepath}.md5"):
-                os.remove(f"{filepath}.md5")
-            if os.path.exists(f"{filepath}.sha256"):
-                os.remove(f"{filepath}.sha256")
-            logger.info(f"Deleted firmware {filename} from {target_dir}")
+            for algorithm in ("md5", "sha256"):
+                if os.path.lexists(f"{filepath}.{algorithm}"):
+                    os.remove(f"{filepath}.{algorithm}")
+            logger.info(f"Deleted firmware {filename} from {validate_target(target)}")
             return True
-        except Exception as e:
+        except OSError as e:
             logger.error(f"Failed to delete {filepath}: {e}")
             return False
 
